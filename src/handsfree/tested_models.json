@@ -1,0 +1,8 @@
+{
+  "about": "Models that passed the Handsfree benchmark. handsfree models marks them 'tested with Handsfree'. Add an id only after it passes the benchmark.",
+  "updated": "2026-12-15",
+  "models": {
+    "openrouter": [],
+    "vercel": []
+  }
+}
