@@ -1,0 +1,22 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+.env.*
+!.env.example
+*.log
+runs/
+.scratch/
+move/
+.tools/
+clients/windows/packaging/out/
+.DS_Store
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+*.sqlite
+
+# local scratch in the project folder itself (images in assets/ and docs/ are kept)
+/*.png
+/*.zip

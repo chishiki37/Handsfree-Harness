@@ -1,0 +1,10 @@
+.DS_Store
+.env
+.env.*
+!.env.example
+*.log
+*.bundle
+.venv/
+__pycache__/
+.scratch/
+.ruff_cache/

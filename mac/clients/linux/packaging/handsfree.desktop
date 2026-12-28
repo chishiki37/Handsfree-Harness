@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Handsfree
+Comment=Open-source computer-use agent: full screen by default, Private mode for one app
+Exec=handsfree
+Icon=handsfree
+Terminal=true
+Categories=Utility;

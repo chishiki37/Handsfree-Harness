@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+*.log
+runs/
+.env
+.env.*
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+clients/target/
+clients/windows/packaging/out/

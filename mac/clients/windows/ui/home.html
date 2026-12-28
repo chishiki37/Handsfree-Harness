@@ -1,0 +1,418 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Handsfree</title>
+<style>
+/* Colours, type and sizes are the Mac app's (HandsfreeClient/UI/Theme.swift). */
+:root {
+  color-scheme: light dark;
+  --canopy: #3b7ded; --canopy-soft: rgba(59,125,237,.12); --canopy-deep: #2563d0;
+  --hold: #f2a600; --hold-text: #8f5b00; --cutaway: #e3365a; --landed: #1fa971;
+  --ink: #1a1a1a; --ink2: #666; --ink3: #8f8f8f;
+  --hairline: rgba(21,23,28,.08); --hairline-strong: rgba(21,23,28,.16);
+  --surface: #fff; --sunken: #f5f5f5; --selected: rgba(0,0,0,.07); --mark: #111; --on-mark: #fff;
+  --b0: #e9743a; --b1: #4fb477; --b2: #e39a35; --b3: #7e5bef; --b4: #3b7ded; --b5: #8c8c8c;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --canopy: #5b95f5; --canopy-soft: rgba(91,149,245,.18); --canopy-deep: #3f7be0;
+    --hold: #ffbb2e; --hold-text: #ffc24d; --cutaway: #ff5577; --landed: #38c98b;
+    --ink: #f2f2f2; --ink2: #a8a8a8; --ink3: #7a7a7a;
+    --hairline: rgba(255,255,255,.09); --hairline-strong: rgba(255,255,255,.16);
+    --surface: #242424; --sunken: #181818; --selected: rgba(255,255,255,.1); --mark: #f2f2f2; --on-mark: #111;
+    --b0: #f08a55; --b1: #62c98b; --b2: #efae52; --b3: #9a7df5; --b4: #5b95f5; --b5: #9b9b9b;
+  }
+}
+* { box-sizing: border-box; margin: 0; }
+html, body { height: 100%; }
+body {
+  font: 13px/1.4 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  color: var(--ink); background: var(--sunken); display: flex; overflow: hidden; user-select: none; cursor: default;
+}
+button, input, select { font: inherit; color: inherit; }
+button { background: none; border: 0; padding: 0; text-align: left; }
+svg { display: block; flex: none; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+:focus-visible { outline: 2px solid var(--canopy); outline-offset: 1px; }
+.row { display: flex; align-items: center; } .grow { flex: 1; min-width: 0; }
+.cut { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.select { user-select: text; cursor: text; }
+.head { font-weight: 600; } .callout { font-size: 12px; } .small { font-size: 11px; font-weight: 500; }
+.mono { font: 11px Consolas, "Cascadia Mono", monospace; } .ink2 { color: var(--ink2); } .ink3 { color: var(--ink3); }
+h1 { font-size: 22px; font-weight: 500; line-height: 1.25; } h2 { font-size: 15px; font-weight: 600; }
+/* sidebar */
+nav { width: 204px; flex: none; padding: 16px 12px; display: flex; flex-direction: column; gap: 2px; border-right: 1px solid var(--hairline); }
+nav .brand { gap: 9px; padding: 0 10px 14px; font-weight: 600; }
+nav button { display: flex; align-items: center; gap: 10px; height: 34px; padding: 0 10px; border-radius: 9px; font-size: 14px; width: 100%; }
+nav button:hover { background: var(--hairline); } nav button.on { background: var(--selected); }
+nav .sub { padding-left: 12px; display: flex; flex-direction: column; gap: 1px; } nav .sub button { height: 28px; font-size: 13px; }
+nav .sub button:not(.on) { color: var(--ink2); }
+.key { font: 11px Consolas, monospace; color: var(--ink2); padding: 2px 6px; border-radius: 5px; background: var(--surface); border: 1px solid var(--hairline-strong); display: inline-block; }
+main { flex: 1; min-width: 0; height: 100%; display: flex; }
+/* home */
+#home { max-width: 784px; width: 100%; height: 100%; margin: 0 auto; padding: 20px 32px 16px; display: flex; flex-direction: column; gap: 14px; }
+.pill { display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 10px; border-radius: 12px; background: var(--surface); border: 1px solid var(--hairline); white-space: nowrap; }
+.dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ink3); flex: none; }
+.tile { background: var(--surface); border: 1px solid var(--hairline); border-radius: 14px; }
+.tile.on { border-color: var(--canopy); background: linear-gradient(var(--canopy-soft), var(--canopy-soft)), var(--surface); }
+.pair { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.wide { display: flex; align-items: center; gap: 10px; padding: 10px 14px; min-height: 54px; }
+.wide > button.grow { display: flex; align-items: center; gap: 10px; }
+.badge { width: 32px; height: 32px; border-radius: 9px; display: grid; place-items: center; color: #fff; flex: none; }
+.badge.s { width: 22px; height: 22px; border-radius: 6px; }
+.badge.b { width: 44px; height: 44px; border-radius: 12px; }
+.switch { width: 38px; height: 22px; border-radius: 11px; background: var(--hairline-strong); position: relative; flex: none; transition: background .15s; }
+.switch::after { content: ""; position: absolute; width: 18px; height: 18px; border-radius: 50%; background: #fff; top: 2px; left: 2px; transition: left .15s; box-shadow: 0 1px 2px rgba(0,0,0,.25); }
+.switch[aria-checked=true] { background: var(--canopy); } .switch[aria-checked=true]::after { left: 18px; }
+.flow { display: flex; flex-wrap: wrap; gap: 8px; }
+.quick, .chip { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 11px; border-radius: 14px; font-size: 12px; background: var(--surface); border: 1px solid var(--hairline-strong); white-space: nowrap; }
+.quick:hover, .chip:hover { background: linear-gradient(var(--canopy-soft), var(--canopy-soft)), var(--surface); }
+.quick .st { width: 20px; font-size: 11px; font-weight: 500; color: var(--ink3); } .quick svg { color: var(--ink3); }
+.quick[aria-pressed=true] { border-color: var(--canopy); background: linear-gradient(var(--canopy-soft), var(--canopy-soft)), var(--surface); }
+.quick[aria-pressed=true] svg, .quick[aria-pressed=true] .st { color: var(--canopy); }
+.chip { color: var(--ink2); border-color: var(--hairline); height: 26px; }
+.modes { display: grid; grid-auto-columns: 1fr; grid-auto-flow: column; gap: 10px; }
+.mode { padding: 12px; display: flex; flex-direction: column; gap: 5px; min-width: 0; } .mode .top { display: flex; justify-content: space-between; color: var(--ink2); }
+.mode.on .top { color: var(--canopy); } .mode .round { color: var(--hairline-strong); } .mode.on .round { color: var(--canopy); }
+.activity { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 14px; overflow: hidden; }
+.box { padding: 10px 14px; min-height: 0; display: flex; flex-direction: column; gap: 8px; }
+.answer { overflow: auto; white-space: pre-wrap; } .shrink { flex: 0 1 auto; min-height: 88px; } .fix { flex: none; }
+.link { color: var(--canopy); font-size: 12px; font-weight: 500; } .link:hover { text-decoration: underline; }
+.btn { height: 28px; padding: 0 12px; border-radius: 9px; font-size: 12px; font-weight: 500; background: var(--surface); border: 1px solid var(--hairline-strong); white-space: nowrap; }
+.btn:hover { background: var(--hairline); } .btn.go { background: var(--canopy); color: #fff; border-color: transparent; } .btn.go:hover { background: var(--canopy-deep); }
+.btn:disabled { opacity: .45; }
+.round { flex: none; } button.round { width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center; background: var(--hairline); }
+button.round:hover { background: var(--hairline-strong); } button.round.fill { background: var(--canopy); color: #fff; } button.round.big { width: 36px; height: 36px; }
+.steps { border-left: 1px solid var(--hairline-strong); margin-left: 7px; }
+.step { display: flex; align-items: center; gap: 8px; height: 24px; margin-left: -8px; }
+.glyph { width: 16px; height: 16px; border-radius: 50%; display: grid; place-items: center; background: linear-gradient(var(--canopy-soft), var(--canopy-soft)), var(--surface); color: var(--canopy); flex: none; }
+.glyph.bad { color: var(--cutaway); background: color-mix(in srgb, var(--cutaway) 14%, var(--surface)); }
+.glyph i { width: 6px; height: 6px; border-radius: 50%; background: var(--canopy); animation: pulse 1.4s infinite; }
+@keyframes pulse { 50% { opacity: .25; } } @media (prefers-reduced-motion: reduce) { .glyph i { animation: none; } .switch, .switch::after { transition: none; } }
+.recent { display: flex; align-items: center; gap: 10px; height: 32px; width: 100%; flex: none; } .recent:hover .t { color: var(--canopy); }
+.ask { display: flex; align-items: center; gap: 8px; height: 48px; padding: 0 6px 0 20px; border-radius: 24px; background: var(--surface); border: 1px solid var(--hairline); flex: none; }
+.ask:focus-within { border-color: var(--canopy); box-shadow: 0 0 0 .5px var(--canopy); } .ask input { flex: 1; border: 0; outline: 0; background: none; font-size: 14px; }
+.warn { border-color: color-mix(in srgb, var(--hold) 60%, transparent); }
+/* lists with a detail */
+.list { width: 230px; flex: none; border-right: 1px solid var(--hairline); display: flex; flex-direction: column; gap: 10px; padding: 20px 10px 10px; }
+.list .items { overflow: auto; flex: 1; } .list .day { padding: 10px 8px 4px; }
+.item { width: 100%; display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 8px; } .item:hover { background: var(--hairline); } .item.on { background: var(--selected); }
+.detail { flex: 1; min-width: 0; background: var(--surface); overflow: auto; padding: 20px 28px 28px; }
+.field { height: 28px; border-radius: 9px; border: 1px solid var(--hairline-strong); background: var(--surface); padding: 0 10px; min-width: 0; }
+.field:focus { outline: 0; border-color: var(--canopy); }
+.act { display: grid; grid-template-columns: 20px 1fr 16px 60px; align-items: center; gap: 10px; padding: 8px 0; border-bottom: 1px solid var(--hairline); }
+/* settings */
+.page { flex: 1; overflow: auto; padding: 20px 32px 32px; } .page > div { max-width: 640px; margin: 0 auto; display: flex; flex-direction: column; gap: 18px; }
+.card > .label { padding: 0 0 8px 14px; font-size: 12px; font-weight: 600; color: var(--ink2); }
+.card .rows > * { padding: 11px 14px; border-bottom: 1px solid var(--hairline); } .card .rows > *:last-child { border-bottom: 0; }
+.set { display: flex; align-items: center; gap: 14px; } .note { font-size: 12px; color: var(--ink2); line-height: 1.45; }
+.seg { display: inline-flex; background: var(--hairline); border-radius: 9px; padding: 2px; gap: 2px; } .seg button { padding: 0 12px; height: 24px; border-radius: 7px; font-size: 12px; }
+.seg button[aria-pressed=true] { background: var(--surface); font-weight: 600; box-shadow: 0 1px 2px rgba(0,0,0,.12); }
+.meter { height: 8px; border-radius: 4px; background: var(--hairline); overflow: hidden; width: 200px; } .meter div { height: 100%; background: var(--ink3); width: 0; } .meter.yes div { background: var(--landed); }
+.center { margin: auto; text-align: center; display: flex; flex-direction: column; align-items: center; gap: 10px; max-width: 360px; }
+.notes h2 { margin: 14px 0 6px; } .notes li { margin: 4px 0 4px 4px; } .notes li::marker { color: var(--canopy); } .notes p { margin: 6px 0; } .notes ul { padding-left: 16px; }
+.said { display: grid; grid-template-columns: 62px 1fr; gap: 12px; padding: 5px 0; }
+dialog { border: 1px solid var(--hairline-strong); border-radius: 14px; background: var(--sunken); color: var(--ink); padding: 22px 24px; width: 460px; margin: auto; } dialog::backdrop { background: rgba(0,0,0,.35); }
+dialog > div { display: flex; flex-direction: column; gap: 14px; }
+</style>
+</head>
+<body>
+<nav id="nav" aria-label="Pages"></nav>
+<main id="main"></main>
+<dialog id="dialog"></dialog>
+<script>
+"use strict";
+// ------------------------------------------------------------------ the app on the other side
+const host = window.chrome && window.chrome.webview;
+const send = m => host ? host.postMessage(JSON.stringify(m)) : (window.sent = window.sent || []).push(m);
+const set = to => send({ do: "set", to });
+let S = null, page = "home", pane = "general", tasks = [], picked = null, query = "", past = [], meeting = null, shown = null, tab = "notes";
+let apps = [], mics = [], login = false, version = "", draft = "", copied = "";
+
+// ------------------------------------------------------------------ small parts
+const ICONS = {
+  home: "M3 9.5 10 4l7 5.5V16a1 1 0 0 1-1 1h-3.5v-4.5h-5V17H4a1 1 0 0 1-1-1z", clock: "M10 3a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM10 6v4l2.6 1.6",
+  people: "M7.3 9.3a2.4 2.4 0 1 0 0-4.8 2.4 2.4 0 0 0 0 4.8zM2.8 15.5c0-2.4 2-4 4.5-4s4.5 1.6 4.5 4M13.4 9.3a2 2 0 1 0-.6-3.9M13.8 11.6c2 .1 3.4 1.6 3.4 3.7",
+  gear: "M10 12.6a2.6 2.6 0 1 0 0-5.2 2.6 2.6 0 0 0 0 5.2zM10 3v2M10 15v2M3 10h2M15 10h2M5.1 5.1l1.4 1.4M13.5 13.5l1.4 1.4M5.1 14.9l1.4-1.4M13.5 6.5l1.4-1.4",
+  bolt: "M11 2.8 4.8 11h4.4l-.6 6.2L15.2 9h-4.6z", mic: "M10 12.2a2.5 2.5 0 0 0 2.5-2.5V5.8a2.5 2.5 0 0 0-5 0v3.9a2.5 2.5 0 0 0 2.5 2.5zM5.2 9.6a4.8 4.8 0 0 0 9.6 0M10 14.4V17",
+  micoff: "M10 12.2a2.5 2.5 0 0 0 2.5-2.5V5.8a2.5 2.5 0 0 0-5 0v3.9a2.5 2.5 0 0 0 2.5 2.5zM5.2 9.6a4.8 4.8 0 0 0 9.6 0M10 14.4V17M4 4l12 12",
+  captions: "M4.5 5h11A1.5 1.5 0 0 1 17 6.5v5a1.5 1.5 0 0 1-1.5 1.5H11l-3.5 3v-3h-3A1.5 1.5 0 0 1 3 11.5v-5A1.5 1.5 0 0 1 4.5 5zM6.5 9.8h3M11.5 9.8h2",
+  speaker: "M4 8v4h2.6L10.500 15V5L6.600 8zM13 7.800a3.200 3.200 0 0 1 0 4.400M14.900 6a5.800 5.800 0 0 1 0 8", quiet: "M4 8v4h2.6l3.900 3V5L6.600 8zM13.500 8.200l3.500 3.600M17 8.200l-3.500 3.600",
+  bar: "M6.500 7h7a3 3 0 0 1 0 6h-7a3 3 0 0 1 0-6z", stop: "M6.500 6.500h7v7h-7z", up: "M10 15.500v-11M5.500 9 10 4.500 14.500 9", check: "m5 10.500 3.300 3.300L15 7", cross: "m6 6 8 8M14 6l-8 8",
+  again: "M5 5.500v3.300h3.300M5.200 8.600a5.600 5.600 0 1 1-.6 3.600", hand: "M8 11V4.800a1.200 1.200 0 0 1 2.400 0V9l4 .9c.8.200 1.300.900 1.200 1.700l-.5 3.900c-.1.900-.8 1.500-1.700 1.500H9.800c-.5 0-1-.2-1.300-.6L5.200 12.600c-.9-1.200.600-2.500 1.700-1.700z",
+  pointer: "M5 4l10 4.300-4.300 1.500L9.200 14zM12.500 12.500l3 3", eye: "M2.800 10S5.300 5.300 10 5.300 17.200 10 17.200 10 14.700 14.700 10 14.700 2.800 10 2.800 10zM10 12a2 2 0 1 0 0-4 2 2 0 0 0 0 4z",
+  windows: "M4 6.500h8.500V14H4zM7.500 6.500V4H16v7.500h-3.500", net: "M10 3a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM3 10h14M10 3c2 2 2.800 4.500 2.800 7s-.8 5-2.800 7c-2-2-2.800-4.500-2.800-7S8 5 10 3z",
+  stack: "m10 3.500 6.500 3.300L10 10 3.500 6.800zM3.500 10l6.500 3.300L16.500 10M3.500 13.200l6.500 3.300 6.500-3.300", lock: "M5.500 9h9v7h-9zM7.300 9V6.800a2.700 2.700 0 0 1 5.400 0V9",
+  keys: "M3 6h14v8.500H3zM6 9h0M9 9h0M12 9h0M14.500 9h0M7 12h6", sliders: "M4 6h7M15 6h1M4 10h1M9 10h7M4 14h6M14 14h2M13 7.700a1.700 1.700 0 1 0 0-3.400 1.700 1.700 0 0 0 0 3.400zM7 11.700a1.700 1.700 0 1 0 0-3.400 1.700 1.700 0 0 0 0 3.400zM12 15.700a1.700 1.700 0 1 0 0-3.400 1.700 1.700 0 0 0 0 3.400z",
+  info: "M10 3a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM10 9.300V13.500M10 6.700h0", ring: "M10 4a6 6 0 1 0 0 12 6 6 0 0 0 0-12z", ringon: "M10 4a6 6 0 1 0 0 12 6 6 0 0 0 0-12zM7.300 10.200l2 2 3.500-3.800",
+  toggle: "M7 6h6a4 4 0 0 1 0 8H7a4 4 0 0 1 0-8zM13 12a2 2 0 1 0 0-4 2 2 0 0 0 0 4z", right: "m8 5.500 4.500 4.500L8 14.500",
+};
+function icon(name, size = 16) {
+  const s = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  s.setAttribute("viewBox", "0 0 20 20"); s.setAttribute("width", size); s.setAttribute("height", size); s.setAttribute("aria-hidden", "true");
+  const p = document.createElementNS("http://www.w3.org/2000/svg", "path"); p.setAttribute("d", ICONS[name]); s.append(p);
+  if (["stop", "bolt"].includes(name)) s.style.fill = "currentColor";
+  return s;
+}
+/** An element. Text is always text: words from the engine are never read as HTML. */
+function h(what, at, ...kids) {
+  const [tag, ...cls] = what.split("."), e = document.createElement(tag || "div");
+  if (cls.length) e.className = cls.join(" ");
+  for (const [k, v] of Object.entries(at || {})) {
+    if (v == null || v === false) continue;
+    if (k.startsWith("on")) e.addEventListener(k.slice(2), v); else if (k === "value") e.value = v; else if (k === "style") e.style.cssText = v; else e.setAttribute(k, v === true ? "" : v);
+  }
+  e.append(...kids.flat(9).filter(x => x != null && x !== false)); return e;
+}
+const btn = (text, on, tip, cls = "") => h("button.btn" + (cls && "." + cls), { onclick: on, title: tip, type: "button" }, text);
+const toggle = (on, label, f, tip) => h("button.switch", { role: "switch", "aria-checked": String(!!on), "aria-label": label, title: tip, onclick: () => f(!on) });
+const badge = (name, color, size = "") => h("div.badge" + size, { style: `background:var(--b${color})` }, icon(name, size === ".s" ? 13 : size === ".b" ? 26 : 18));
+const keysOf = n => (S.settings.shortcuts[n] || "");
+const keyed = (text, n) => keysOf(n) ? `${text} (${keysOf(n)}).` : text + ".";
+const time = t => new Date(t * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+const span = s => s < 60 ? `${s.toFixed(1)} s` : s < 3600 ? `${Math.floor(s / 60)} min ${Math.round(s % 60)} s` : `${Math.floor(s / 3600)} h ${Math.floor(s % 3600 / 60)} min`;
+const lasted = t => Math.max(0, (t.ended || Date.now() / 1000) - t.started);
+function ago(t) { const s = Date.now() / 1000 - t; return s < 3600 ? `${Math.max(1, Math.floor(s / 60))} m` : s < 86400 ? `${Math.floor(s / 3600)} h` : new Date(t * 1000).toLocaleDateString([], { weekday: "short" }); }
+const day = t => { const d = new Date(t * 1000).toDateString(), n = new Date(); if (d === n.toDateString()) return "Today"; n.setDate(n.getDate() - 1); return d === n.toDateString() ? "Yesterday" : "Earlier"; };
+const taking = () => ["tell", "recording"].includes(S.meeting.phase);
+function copy(text, what) { send({ do: "copy", text }); copied = what; draw(); setTimeout(() => { copied = ""; draw(); }, 1500); }
+
+// ------------------------------------------------------------------ sidebar
+const PAGES = [["home", "Home", "home"], ["history", "History", "clock"], ["meetings", "Meetings", "people"], ["settings", "Settings", "gear"]];
+const PANES = () => [["general", "General", "toggle"], ["models", "Models", "stack"], ["voice", "Voice", "mic"], ["privacy", "Privacy", "lock"], ["shortcuts", "Shortcuts", "keys"], ["advanced", "Advanced", "sliders"], ["about", "About", "info"]].filter(Boolean);
+function go(p, q) { if (S && S.check.on) send({ do: "mic_check", on: false }); page = p; if (q) pane = q; if (p === "meetings") send({ do: "meetings" }); if (p === "settings") send({ do: "host_lists" }); draw(); }
+function drawNav() {
+  const mark = document.createElementNS("http://www.w3.org/2000/svg", "svg"); mark.setAttribute("viewBox", "0 0 22 22"); mark.setAttribute("width", 22); mark.setAttribute("height", 22);
+  mark.innerHTML = '<circle cx="11" cy="11" r="11" fill="var(--mark)" stroke="none"/><path d="M7 9v4M11 7v8M15 8.200v5.600" stroke="var(--on-mark)" stroke-width="2.200"/>';
+  const row = ([id, name, i], on, f) => h("button" + (on ? ".on" : ""), { onclick: f, "aria-current": on ? "page" : null }, icon(i, 17), name);
+  return [h("div.brand.row", {}, mark, h("span.cut", {}, S.name)),
+    PAGES.map(p => row(p, page === p[0] && p[0] !== "settings", () => go(p[0]))),
+    page === "settings" && h("div.sub", {}, PANES().map(p => row(p, pane === p[0], () => go("settings", p[0])))),
+    h("div.grow"), keysOf("talk") && h("div", { style: "padding:0 10px 6px" }, h("span.key", {}, keysOf("talk")), h("div.small.ink2", { style: "margin-top:5px" }, "Hold to talk, in any app"))];
+}
+
+// ------------------------------------------------------------------ home
+const TRY = () => ["What can I do on this page?", "Summarize this page", "Draft a reply to this email", "Where do I change this setting?", "Explain this error"];
+function status() {
+  const c = { off: ["Not connected", "--ink3"], connecting: ["Connecting", "--hold"], failed: ["Not reachable", "--cutaway"] }[S.status]; if (c) return c;
+  return { idle: ["Ready", "--landed"], listening: ["Listening", "--canopy"], thinking: [S.text || "Thinking", "--canopy"], working: ["Working", "--canopy"], waiting: ["Waiting for you", "--hold"], error: ["Problem", "--cutaway"] }[S.doing];
+}
+function quick(i, name, on, tip, f) { return h("button.quick", { "aria-pressed": String(on), title: tip, onclick: f, "data-q": name }, icon(i, 14), h("span", {}, name), h("span.st", {}, on ? "On" : "Off")); }
+function liveTile() {
+  const l = S.live, on = l.on || l.starting;
+  const tip = taking() ? "Taking notes needs Live. Click to open Meetings, where you can stop the notes." : on ? keyed("Live is on: it keeps listening and watching. Click to turn it off", "live") : keyed("Keeps listening and watching your screen, so you can just talk. Click to turn it on", "live");
+  const flip = () => on && taking() ? go("meetings") : send({ do: "live", on: !on });
+  return h("div.tile.wide" + (on ? ".on" : ""), { title: tip },
+    h("button.grow", { onclick: flip, tabindex: -1 }, badge("bolt", on ? 1 : 5), h("div.grow", {}, h("div.head", {}, on ? "Live is on" : "Live"), h("div.small.ink2.cut", {}, l.muted ? "Muted" : l.starting ? "Starting" : l.on ? "Listening and watching" : "Talk while it watches and acts"))),
+    l.on && h("button.round", { title: keyed("Live forgets this conversation and starts a new one", "fresh"), "aria-label": "New topic", onclick: () => send({ do: "fresh" }) }, icon("again", 15)),
+    toggle(on, "Live mode", flip, tip));
+}
+function meetingTile() {
+  const m = S.meeting, w = { off: ["Meeting notes", "Who said what"], starting: ["Starting", "Nothing is recorded yet"], tell: ["Tell everyone first", "Nothing is recorded yet"], recording: ["Taking notes", "Click to ask about the meeting"], writing: ["Writing the notes", "This can take a few minutes"] }[m.phase];
+  return h("div.tile.wide" + (m.phase !== "off" ? ".on" : ""), {},
+    h("button.grow", { onclick: () => go("meetings"), title: m.phase === "off" ? "Writes down who said what, and the notes. Click to see past meetings." : "Open Meetings: ask about this one, or stop the notes" }, badge("people", m.phase === "off" ? 5 : 3), h("div.grow", {}, h("div.head.cut", {}, w[0]), h("div.small.ink2.cut", {}, w[1]))),
+    m.phase === "off" && btn("Start", newMeeting, "Notes of a meeting around this PC or on it. It asks first whether everyone was told."),
+    ["starting", "tell"].includes(m.phase) && btn("Cancel", () => send({ do: "meeting_stop" }), "Do not take notes"),
+    m.phase === "recording" && btn("Stop", () => send({ do: "meeting_stop" }), "Stop, and write the notes"));
+}
+function quickActions() {
+  const s = S.settings;
+  return h("div.flow", { role: "group", "aria-label": "Quick actions" },
+    quick("captions", "Captions", s.captions, s.captions ? "What it hears and says is written under the bar. Click to turn captions off." : "Click to write what it hears and says under the bar, and to see a reply you missed.", () => set({ captions: !s.captions })),
+    quick(s.aloud ? "speaker" : "quiet", "Read aloud", s.aloud, taking() ? "Silent while the meeting is written down." : keyed(s.aloud ? "Replies are read out loud. Click to turn it off" : "Click to have replies read out loud", "aloud"), () => set({ aloud: !s.aloud })),
+    quick("bar", "Show the bar", s.bar, s.bar ? "The small bar on your screen: type a command, talk, stop it, or open Home. Click to hide it, which also turns Live off and stops what is running." : "Click to put the small bar back on your screen: type a command, talk, stop it, or open Home.", () => s.bar && taking() ? go("meetings") : set({ bar: !s.bar })),
+    S.live.on && quick(S.live.muted ? "micoff" : "mic", "Microphone", !S.live.muted, S.live.muted ? keyed("Live does not hear you. Click to turn the microphone on", "mute") : keyed("Live hears you. Click to turn the microphone off", "mute"), () => send({ do: "toggle_mute" })));
+}
+const MODEICON = { guide: "hand", "dry-run": "eye", background: "windows", drive: "pointer" };
+function modes() {
+  return h("div", {}, h("div.row", { style: "margin-bottom:8px" }, h("div.callout.head.ink2.grow", {}, "How it acts"),
+    h("button.link.cut", { style: "max-width:60%", title: "The model it asks. Click to change it.", onclick: () => go("settings", "models") }, S.settings.model || "Pick a model")),
+    h("div.modes", { role: "radiogroup", "aria-label": "How it acts" }, S.modes.map(m => { const on = S.settings.mode === m.id;
+      return h("button.tile.mode" + (on ? ".on" : ""), { role: "radio", "aria-checked": String(on), title: m.note, onclick: () => on || set({ mode: m.id }) }, h("div.top", {}, icon(MODEICON[m.id], 18), h("span.round", {}, icon(on ? "ringon" : "ring", 18))), h("div.head", {}, m.title), h("div.small.ink2.cut", {}, m.short)); })));
+}
+function glyph(s) { return h("span.glyph" + (["failed", "stopped"].includes(s) ? ".bad" : ""), {}, s === "active" ? h("i") : icon(["failed", "stopped"].includes(s) ? "cross" : "check", 10)); }
+function nowCard(t) {
+  return h("div.tile.box.shrink", {}, h("div.row", { style: "gap:10px" }, h("div.head.cut.grow", {}, t.title), h("span.mono.ink2", { "data-since": t.started }, clock(t.started)), btn("Stop", () => send({ do: "stop" }), "Stop it (or press Esc twice)")),
+    t.steps.length > 0 && h("div.steps", {}, t.steps.slice(-6).map(s => h("div.step", {}, glyph(s.state), h("span.cut.grow" + (s.state === "active" ? ".head" : ""), {}, s.text), s.ms > 0 && h("span.mono.ink3", {}, (s.ms / 1000).toFixed(1) + " s")))));
+}
+const clock = t => { const s = Math.max(0, Math.floor(Date.now() / 1000 - t)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
+function answerCard(a) {
+  return h("div.tile.box.shrink", {}, h("div.row", {}, h("div.callout.head.ink2.grow", {}, a.problem ? "What happened" : "Answer"), h("button.link", { onclick: () => send({ do: "dismiss_answer" }) }, "Dismiss")),
+    h("div.answer.select", {}, a.text), h("div.row", { style: "gap:8px" }, btn(copied === "answer" ? "Copied" : "Copy", () => copy(a.text, "answer"), "Copy it")));
+}
+function recentCard() {
+  return h("div.tile.box.fix", { style: "gap:2px" }, h("div.row", {}, h("div.callout.head.ink2.grow", {}, "Recent"), h("button.link.row", { style: "gap:2px", title: "Every task, with its steps", onclick: () => go("history") }, "History", icon("right", 12))),
+    S.recent.length === 0 && h("div.callout.ink2", { style: "padding:6px 0" }, "Nothing yet. Ask for something below."),
+    S.recent.map(t => h("button.recent", { title: "Put this in the field, to ask it again", onclick: () => fill(t.title) }, badge(t.state === "done" ? "check" : "cross", t.state === "done" ? 1 : 5, ".s"), h("span.t.cut.grow", {}, t.title), h("span.small.ink2", {}, `${t.state === "done" ? "Done" : "Stopped"} in ${span(lasted(t))}`), h("span.small.ink3", { style: "width:36px;text-align:right" }, ago(t.started)))));
+}
+function fill(text) { draft = text; page = "home"; draw(); const f = document.getElementById("ask"); f.value = text; f.focus(); draw(); }
+function ask() { const f = document.getElementById("ask"), text = f.value.trim(); if (!text) return; send({ do: "ask", text }); draft = f.value = ""; draw(); }
+/** With something else to show, the recent tasks need a window tall enough for both. */
+const roomy = () => !(S.now || S.answer) || innerHeight >= (S.needed || S.note ? 740 : 680);
+function drawHome() {
+  return [h("div.row", { style: "gap:10px" }, h("h1.grow", {}, "What can I do for you?"), (([t, c]) => h("div.pill.small.ink2", { title: "What Handsfree is doing now", role: "status" }, h("span.dot", { style: `background:var(${c})` }), t))(status())),
+    S.note && S.status !== "ready" && h("div.row.callout.ink2", { style: "gap:10px" }, h("span.grow.select", {}, S.note), S.status === "failed" && h("button.link", { onclick: () => send({ do: "retry" }) }, "Retry")),
+    S.needed && h("div.tile.wide.warn", { style: "min-height:0" }, h("div.grow.callout", {}, S.needed), btn("Set up", () => go("settings", "models"), null, "go")),
+    h("div.pair", {}, liveTile(), meetingTile()), quickActions(), modes(),
+    h("div.activity", {}, S.now ? nowCard(S.now) : S.answer && answerCard(S.answer), roomy() && recentCard())];
+}
+function drawAsk() {
+  const talk = !draft.trim() || S.talking;
+  return [S.now || S.answer ? null : h("div.flow", { role: "group", "aria-label": "Things to try", style: "margin-bottom:10px" }, TRY().map(t => h("button.chip", { title: "Puts this in the field. Nothing runs until you send it.", onclick: () => fill(t) }, t))),
+    talk ? "talk" : "send"];
+}
+
+// ------------------------------------------------------------------ history
+function drawHistory() {
+  const q = query.trim().toLowerCase(), list = tasks.filter(t => t.title.toLowerCase().includes(q)), t = list.find(x => x.id === picked) || list[0];
+  let last = "";
+  return [h("div.list", {}, h("h1", { style: "padding:0 8px" }, "History"), h("input.field", { placeholder: "Search tasks", value: query, "aria-label": "Search tasks", id: "search", oninput: e => { query = e.target.value; draw(); } }),
+      h("div.items", {}, list.map(x => { const d = day(x.started), first = d !== last; last = d; return [first && h("div.day.small.ink3", {}, d), h("button.item" + (x === t ? ".on" : ""), { onclick: () => { picked = x.id; draw(); } }, glyph(x.state === "done" ? "done" : x.state), h("div.grow", {}, h("div.cut", {}, x.title), h("div.small.ink3", {}, `${time(x.started)} · ${span(lasted(x))}`)))]; }))),
+    t ? h("div.detail", {}, h("h2.select", {}, t.title), h("div.small.ink2", { style: "margin:4px 0 14px" }, `${day(t.started)} ${time(t.started)} · ${(S.modes.find(m => m.id === t.mode) || {}).title || t.mode} · ${t.steps.length} ${t.steps.length === 1 ? "action" : "actions"} · ${span(lasted(t))}`),
+        t.note && h("div.select.ink2", { style: "background:var(--sunken);border-radius:14px;padding:12px;margin-bottom:12px;white-space:pre-wrap" }, t.note),
+        t.steps.map((s, i) => h("div.act", {}, h("span.mono.ink3", {}, String(i + 1)), h("div.grow", {}, h("div.cut", {}, s.text), h("div.mono.ink3.cut.select", {}, s.error ? `${s.line} — ${s.error}` : s.line)), glyph(s.state), h("span.mono", { style: "text-align:right" }, s.ms ? (s.ms / 1000).toFixed(2) + " s" : ""))),
+        h("div.row", { style: "gap:8px;margin-top:14px" }, btn("Ask again", () => fill(t.title), "Puts this request in the field on Home. Nothing runs until you send it."), btn(copied === "log" ? "Copied" : "Copy log", () => copy(t.steps.map(s => `${s.line}\t${(s.ms / 1000).toFixed(2)} s${s.error ? "\t" + s.error : ""}`).join("\n"), "log"), "Every line it ran, with how long each took")))
+      : h("div.detail.row", {}, h("div.center.ink2", {}, q ? "No tasks match your search" : "No tasks yet"))];
+}
+
+// ------------------------------------------------------------------ meetings
+function newMeeting() {
+  const d = document.getElementById("dialog"); let anyone = true;
+  const title = h("input.field", { placeholder: "Meeting name (optional)", maxlength: 200, "aria-label": "Meeting name", style: "width:100%" });
+  const who = toggle(true, "Anyone may ask it something", v => { anyone = v; who.setAttribute("aria-checked", String(v)); }); who.onclick = null;
+  who.addEventListener("click", e => { e.stopImmediatePropagation(); anyone = !anyone; who.setAttribute("aria-checked", String(anyone)); }, true);
+  d.replaceChildren(h("div", {}, h("h1", {}, "Take notes of a meeting"), title,
+    h("div.note", {}, "It writes down what your microphone hears and everything this PC plays, so it works in a room and on a call. It keeps text, never the sound. " + (S.hears_here ? "Speech becomes text on this PC." : "The sound of voices goes to your speech-to-text model.")),
+    h("div.set", {}, h("div.grow", {}, h("div", {}, "Anyone may ask it something"), h("div.note", {}, "By saying “Handsfree” first. Off: only you.")), who),
+    h("div.note", {}, "Next, you tell everyone. Nothing is recorded before you say that everyone knows."),
+    h("div.row", { style: "gap:8px;justify-content:flex-end" }, btn("Cancel", () => d.close()), btn("Continue", () => { d.close(); send({ do: "meeting_start", title: title.value, anyone }); go("meetings"); }, null, "go"))));
+  d.showModal(); title.focus();
+}
+function meetingNow() {
+  const m = S.meeting, stop = () => send({ do: "meeting_stop" }), name = h("h1", {}, m.title || "This meeting");
+  if (m.phase === "starting") return [name, card(null, h("div", {}, h("div.head", {}, "Getting ready"), h("div.note", {}, "Nothing is recorded yet. You tell everyone first."))), h("div", {}, btn("Cancel", stop))];
+  if (m.phase === "tell") return [name, card(null, h("div", {}, h("div.head", { style: "margin-bottom:6px" }, "Tell everyone first"), h("div.note", {}, m.note), h("div.row", { style: "gap:8px;margin-top:12px" }, btn("Everyone knows", () => send({ do: "meeting_told" }), "Start writing down what is said", "go"), btn("Cancel", stop, "Nothing was recorded"))))];
+  if (m.phase === "writing") return [name, card(null, h("div", {}, h("div.head", {}, "Writing the notes"), h("div.note", {}, "This can take a few minutes after a long meeting.")))];
+  const q = h("input.field", { id: "mq", placeholder: "What did we decide so far?", maxlength: 500, style: "width:100%", "aria-label": "Your question", onkeydown: e => { if (e.key === "Enter" && q.value.trim()) { send({ do: "meeting_ask", text: q.value.trim() }); q.value = ""; } } });
+  return [name, card(null, h("div", {}, h("div.row", { style: "gap:10px;margin-bottom:6px" }, h("span.dot", { style: "background:var(--cutaway);width:9px;height:9px" }), h("div.head", {}, "Taking notes")), m.note && h("div.note", { style: "color:var(--hold-text)" }, m.note),
+      h("div.note", {}, "The microphone and everything this PC plays go into the notes. Mute the microphone for private remarks; what the PC plays is still written down."),
+      h("div.row", { style: "gap:8px;margin-top:12px" }, btn(S.live.muted ? "Unmute my microphone" : "Mute my microphone", () => send({ do: "toggle_mute" })), btn("Stop and write the notes", stop, null, "go")))),
+    card("Ask about the meeting", h("div", {}, q, h("div.note", { style: "margin-top:6px" }, "Press Enter. The answer shows as a caption."), S.answer && !S.answer.problem && h("div.select", { style: "margin-top:8px" }, S.answer.text)))];
+}
+function words(text) { // **bold** and *italics*, as text; links stay plain
+  return text.split(/(\*\*[^*]+\*\*|\*[^*\s][^*]*\*)/).filter(Boolean).map(p => p.startsWith("**") && p.length > 4 ? h("b", {}, p.slice(2, -2)) : p.startsWith("*") && p.length > 2 ? h("i", {}, p.slice(1, -1)) : p);
+}
+function notes(md) {
+  const out = []; let ul = null;
+  for (const raw of md.split("\n")) { const l = raw.trim(), b = l.match(/^[-*]\s+(.*)/), t = l.match(/^#+\s+(.*)/);
+    if (b) { if (!ul) out.push(ul = h("ul")); ul.append(h("li", {}, words(b[1]))); continue; } ul = null; if (t) out.push(h("h2", {}, t[1])); else if (l) out.push(h("p", {}, words(l))); }
+  return h("div.notes.select", {}, out);
+}
+function drawMeetings() {
+  const live = S.meeting.phase !== "off", list = past, m = shown === "now" ? null : list.find(x => x.id === shown);
+  const open = id => { shown = id; tab = "notes"; if (id !== "now") send({ do: "meeting", id }); draw(); };
+  let detail;
+  if (live && (shown === "now" || !m)) detail = h("div.page", {}, h("div", {}, meetingNow()));
+  else if (m) {
+    const it = meeting && meeting.id === m.id ? meeting : null, text = it && (tab === "notes" ? it.notes : it.lines.map(l => `[${time(l.at)}] ${l.who}: ${l.text}`).join("\n"));
+    detail = h("div.detail", {}, h("h1.select", {}, m.title), h("div.callout.ink2", { style: "margin:4px 0 14px" }, `${new Date(m.started * 1000).toLocaleDateString([], { day: "numeric", month: "short", year: "numeric" })}, ${time(m.started)} · ${m.ended ? span(m.ended - m.started) : "cut short"}`),
+      h("div.row", { style: "gap:8px;margin-bottom:14px" }, h("div.seg", {}, [["notes", "Notes"], ["transcript", "Transcript"]].map(([id, n]) => h("button", { "aria-pressed": String(tab === id), onclick: () => { tab = id; draw(); } }, n))), h("div.grow"), it && btn(copied === "meeting" ? "Copied" : "Copy", () => copy(text, "meeting")), btn("Show in Explorer", () => send({ do: "folder", which: "meeting", id: m.id }))),
+      !it ? null : tab === "notes" ? (it.notes ? notes(it.notes) : h("div.note", {}, "There are no notes: the meeting was cut short. What was heard is under Transcript.")) : it.lines.length ? it.lines.map(l => h("div.said.select", {}, h("span.mono.ink3", {}, time(l.at)), h("div", {}, h("div.callout.head.ink2", {}, l.who), l.text))) : h("div.note", {}, "Nothing was heard."));
+  } else detail = h("div.detail.row", {}, h("div.center", {}, badge("people", 3, ".b"), h("h2", {}, "No meetings yet"), h("div.note", {}, "Handsfree writes down who said what, then a summary, the decisions and the actions. It keeps text, never the sound.")));
+  return [h("div.list", {}, h("h1", { style: "padding:0 8px" }, "Meetings"), !live && h("div", { style: "padding:0 8px" }, btn("Take notes", newMeeting, "Notes of a meeting around this PC or on it", "go")),
+    h("div.items", {}, live && h("button.item" + (shown === "now" || !m ? ".on" : ""), { onclick: () => open("now") }, h("span.dot", { style: "background:var(--cutaway)" }), h("span.head", {}, "Now")), list.map(x => h("button.item" + (x === m ? ".on" : ""), { onclick: () => open(x.id) }, h("div.grow", {}, h("div.cut", {}, x.title), h("div.small.ink3", {}, `${new Date(x.started * 1000).toLocaleDateString([], { day: "numeric", month: "short" })}, ${time(x.started)}`)))))), detail];
+}
+
+// ------------------------------------------------------------------ settings
+function card(title, ...rows) { return h("div.card", {}, title && h("div.label", {}, title), h("div.tile.rows", {}, rows)); }
+const setting = (name, note, ...control) => h("div.set", {}, h("div.grow", {}, h("div", {}, name), note && h("div.note", {}, note)), control);
+const onoff = (name, note, key) => setting(name, note, toggle(S.settings[key], name, v => set({ [key]: v })));
+function text(key, hint, list, width = 260) {
+  const commit = e => { if (e.target.value.trim() !== S.settings[key]) set({ [key]: e.target.value.trim() }); };
+  return [h("input.field", { id: "f-" + key, value: S.settings[key], placeholder: hint, list: list && "l-" + key, spellcheck: "false", "aria-label": key.replace("_", " "), style: `width:${width}px`, onchange: commit, onkeydown: e => e.key === "Enter" && e.target.blur() }), list && h("datalist", { id: "l-" + key }, list.map(v => h("option", { value: v })))];
+}
+const pick = (key, options) => h("select.field", { id: "f-" + key, "aria-label": key, style: "max-width:260px", onchange: e => set({ [key]: e.target.value }) }, options.map(([v, n]) => h("option", { value: v, selected: S.settings[key] === v }, n)));
+function secret(id, name, note) {
+  const has = S.keys.includes(id), f = h("input.field", { id: "k-" + id, type: "password", autocomplete: "off", placeholder: has ? "Saved. Type to replace it" : "Paste it here", style: "width:200px", "aria-label": name });
+  const save = () => { if (f.value.trim()) { send({ do: "secret", name: id, value: f.value }); f.value = ""; f.blur(); } }; f.addEventListener("keydown", e => e.key === "Enter" && save());
+  return setting(name, note, f, btn("Save", save), has && btn("Remove", () => send({ do: "secret", name: id, value: "" }), "Forget it"));
+}
+const KNOWN = { model: ["openai:gpt-6-luna", "openrouter:anthropic/claude-haiku-5.5", "openrouter:google/gemini-3.1-flash-lite"], live_model: ["gemini-live:gemini-live-1", "openai-realtime:gpt-realtime-2.1"], listening: ["openai:gpt-4o-mini-transcribe"] };
+const REACH = [["near", "Near"], ["normal", "Normal"], ["far", "Far"]];
+const PANE = {
+  general: () => ["General", card("Behaviour", h("div", {}, h("div", { style: "margin-bottom:8px" }, "How it acts"), h("div.seg", {}, S.modes.map(m => h("button", { "aria-pressed": String(S.settings.mode === m.id), title: m.note, onclick: () => set({ mode: m.id }) }, m.title))), h("div.note", { style: "margin-top:8px" }, (S.modes.find(m => m.id === S.settings.mode) || {}).note))),
+    card("On screen", onoff("Show the bar", "What Handsfree is doing. Click its text to type a command, talk (in Live: mute), stop what runs, or open Home, where the other options are.", "bar"), setting("Where the bar is", "Drag it anywhere. It stays there.", btn("Put it back", () => set({ bar_at: null }))), onoff("Show captions", "What it hears and says, under the bar.", "captions"),
+      onoff("Let Handsfree draw on my screen", "Boxes, arrows, numbered steps, notes and written answers. Esc clears them.", "draw")),
+    card("Startup", setting("Open Handsfree when I sign in", "It starts by the clock, without opening this window.", toggle(login, "Open when I sign in", on => send({ do: "login", on }))))],
+  models: () => { const l = k => KNOWN[k] || KNOWN.model;
+    return ["Models", card("Models", setting("For requests", "Provider and model, like openai:gpt-6-luna. It must accept pictures.", text("model", "provider:model", l("model"))),
+        setting("For Live", "Empty: Gemini Live.", text("live_model", "gemini-live:gemini-live-1", l("live_model"))),
+        setting("Speech to text", "Turns what you say into text. Needed to talk.", text("listening", "openai:gpt-4o-mini-transcribe", l("listening"))),
+        setting("For meeting notes", "Empty: the one for requests.", text("meeting_model", "same as requests", l("meeting_model")))),
+      card("Keys", secret("openai", "OpenAI"), secret("gemini", "Google Gemini"), secret("anthropic", "Anthropic"), secret("openrouter", "OpenRouter"), h("div.note", {}, "Kept in Windows Credential Manager, never in a file. A key is used only for the models you pick above."))]; },
+  voice: () => { const c = S.check, bar = h("div.meter" + (c.heard ? ".yes" : ""), {}, h("div", { style: `width:${Math.min(100, Math.max(0, (20 * Math.log10(Math.max(c.level, .0001)) + 60) / 60 * 100))}%` }));
+    return ["Voice", card("Microphone", setting("Microphone", "Open while you talk, and while Live is on.", pick("microphone", [["", "Windows default"], ...mics.map(m => [m.id, m.name])])),
+        setting("How far away you are", "Near: close to this PC. Normal: also a quiet voice. Far: from across the room.", h("div.seg", {}, REACH.map(([v, n]) => h("button", { "aria-pressed": String(S.settings.reach === v), onclick: () => set({ reach: v }) }, n)))),
+        setting("Check the microphone", c.on ? (c.heard ? "That is heard." : c.times ? `Heard you ${c.times} time${c.times === 1 ? "" : "s"}.` : "Speak from where you usually sit.") : "Shows how loud you are. Nothing is kept or sent.", c.on && bar, btn(c.on ? "Stop" : "Check", () => send({ do: "mic_check", on: !c.on }))), (S.live.on || S.live.starting) && h("div.note", {}, "Live is using the microphone, so the check waits until it is off.")),
+      card("Replies", onoff("Show captions", "What it hears and says, under the bar.", "captions"), onoff("Read aloud", "With captions on or off. In Live, the microphone waits while it speaks, so it does not hear itself.", "aloud"))]; },
+  privacy: () => ["Privacy", card("What leaves your PC", setting("Share", "Private mode sends only that app's windows; everything else is blacked out, and it acts only there. The app must be open.", h("select.field", { id: "f-share", "aria-label": "Share", style: "max-width:260px", onchange: e => set({ share_app: e.target.value }) }, h("option", { value: "" }, "Whole screen"), [...new Set([S.settings.share_app, ...apps])].filter(Boolean).map(a => h("option", { value: a, selected: a === S.settings.share_app }, "Only " + a)))), h("div.note", {}, S.sending ? S.sending + "." : "Not connected.")),
+    card("What the model sees", onoff("Show Handsfree in pictures and recordings", "Off: the bar, the captions and this window are left out of the pictures the model gets, and of screen shares.", "visible")),
+    card("On this PC", setting("What it remembers", "Your standing rules, facts, skills and meetings, in files you can edit.", btn("Open the folder", () => send({ do: "folder", which: "data" }))), setting("History", `${tasks.length} tasks, kept only on this PC.`, btn("Clear", () => send({ do: "clear_history" }))))],
+  shortcuts: () => ["Shortcuts", card("Keys", [["talk", "Talk (hold)", "Hold, say one request, let go to send it."], ["open", "Open Home"], ["live", "Turn Live on or off"], ["mute", "Mute or unmute Live"], ["fresh", "Start a new topic in Live"], ["aloud", "Read replies aloud or stop"], ["stop", "Also stop with"]].map(([id, name, note]) => setting(name, [note, taken[id]].filter(Boolean).join(" "), recorder(id))), setting("Stop everything", null, h("span.key", {}, "Esc Esc")), h("div.note", {}, "Click one and press the new keys, with Ctrl, Alt or Shift. Backspace removes it. Esc twice always stops everything."))],
+  advanced: () => ["Advanced", card("Engine", h("div.note", {}, "The engine is the background program that runs your requests and calls the models. Handsfree starts and stops it."), setting("Status", S.note, h("span.pill.small", {}, h("span.dot", { style: `background:var(${S.status === "ready" ? "--landed" : S.status === "failed" ? "--cutaway" : "--hold"})` }), { ready: "Connected", connecting: "Connecting", failed: "Not reachable", off: "Not connected" }[S.status]), btn("Restart", () => send({ do: "retry" })))),
+    card("Other options", h("div.note", {}, "Names it should spell your way, a wake word and more are in config.toml. README.md lists them."))],
+  about: () => ["About", card(null, setting(S.name, version ? "Version " + version : ""), h("div.note", {}, "MIT licensed. Voice detection: Silero VAD, MIT. The windows use Microsoft Edge WebView2."))],
+};
+let taken = {}, recording = "";
+function recorder(id) {
+  const b = h("button.key", { style: "min-width:120px;text-align:center;padding:5px 8px" + (recording === id ? ";border-color:var(--canopy)" : ""), "aria-label": "Shortcut", onclick: () => { recording = id; draw(); document.getElementById("rec-" + id).focus(); }, id: "rec-" + id, onblur: () => setTimeout(() => { if (recording === id && (document.activeElement || {}).id !== "rec-" + id) { recording = ""; draw(); } }),
+    onkeydown: e => { if (recording !== id) return; e.preventDefault(); if (e.key === "Escape") { recording = ""; return draw(); } if (e.key === "Backspace" || e.key === "Delete") { recording = ""; return set({ shortcuts: { [id]: "" } }); }
+      if (["Control", "Alt", "Shift", "Meta"].includes(e.key)) return; const name = combo(e); if (name) { recording = ""; set({ shortcuts: { [id]: name } }); } } }, recording === id ? "Press the keys" : keysOf(id) || "None");
+  return b;
+}
+function combo(e) {
+  const k = e.code.startsWith("Key") ? e.code.slice(3) : e.code.startsWith("Digit") ? e.code.slice(5) : /^F\d+$/.test(e.code) ? e.code : e.code === "Space" ? "Space" : null;
+  if (!k || !(e.ctrlKey || e.altKey || (/^F/.test(k) && k.length > 1))) return null;
+  return [e.ctrlKey && "Ctrl", e.altKey && "Alt", e.shiftKey && "Shift", k].filter(Boolean).join("+");
+}
+
+// ------------------------------------------------------------------ drawing the page
+const was = {};
+/** Draws a part again only when what it shows changed, and never under the user's hands. */
+function part(node, key, make) { if (was[node.id] === key && node.childNodes.length) return; const a = document.activeElement;
+  const typing = a && node.contains(a) && ["INPUT", "SELECT"].includes(a.tagName) ? a : null; const keep = typing && { id: typing.id, value: typing.value, at: typing.type === "password" || typing.tagName === "SELECT" ? null : typing.selectionStart };
+  const button = !typing && a && node.contains(a) ? a.id || a.getAttribute("aria-label") || a.dataset.q : null, scroll = [...node.querySelectorAll(".items,.page,.detail,.answer")].map(x => x.scrollTop);
+  was[node.id] = key; node.replaceChildren(...[make()].flat(9).filter(Boolean)); [...node.querySelectorAll(".items,.page,.detail,.answer")].forEach((x, i) => x.scrollTop = scroll[i] || 0);
+  if (keep && keep.id) { const f = document.getElementById(keep.id); if (f) { f.value = keep.value; f.focus(); if (keep.at != null) f.setSelectionRange(keep.at, keep.at); } }
+  else if (button) { const b = [...node.querySelectorAll("button")].find(x => (x.id || x.getAttribute("aria-label") || x.dataset.q) === button); if (b) b.focus({ focusVisible: false }); } }
+function draw() {
+  if (!S) return; document.title = S.name; const nav = document.getElementById("nav"), main = document.getElementById("main"), top = JSON.stringify([page, pane, S.name, keysOf("talk")]);
+  part(nav, top, drawNav);
+  if (page === "home") {
+    let box = document.getElementById("home");
+    if (!box) { const f = h("input", { id: "ask", placeholder: "Ask Handsfree to do something", autocomplete: "off", "aria-label": "Ask Handsfree to do something", value: draft, oninput: e => { draft = e.target.value; draw(); }, onkeydown: e => e.key === "Enter" && ask() });
+      main.replaceChildren(box = h("div", { id: "home" }, h("div", { id: "over", style: "flex:1;min-height:0;display:flex;flex-direction:column;gap:14px" }), h("div", { style: "flex:none" }, h("div", { id: "try" }), h("div.ask", {}, f, h("div", { id: "go" })), h("div.small.ink3.cut", { id: "sending", style: "text-align:center;margin-top:8px;min-height:15px" })))); was.main = ""; f.focus(); for (const k of ["over", "try", "go"]) was[k] = null; }
+    const { level, check, caption, ...seen } = S; part(document.getElementById("over"), JSON.stringify([seen, copied, roomy()]), drawHome);
+    const [chips, what] = drawAsk(), t = S.talking, live = S.live.on; part(document.getElementById("try"), String(!!chips), () => chips || []);
+    part(document.getElementById("go"), JSON.stringify([what, t, live, S.live.muted, keysOf("talk")]), () => what === "send" ? h("button.round.big.fill", { title: "Send (Enter)", "aria-label": "Send", onclick: ask }, icon("up", 18))
+      : h("button.round.big.fill", { title: live ? (S.live.muted ? "Live is muted. Turn the microphone on above." : "Live is on: just talk.") : t ? "Listening. Click to stop and send what you said." : "Click, say one request, and click again to send it." + (keysOf("talk") ? ` From any app: hold ${keysOf("talk")}.` : ""), "aria-label": t ? "Stop listening" : "Talk", onclick: () => live || send({ do: "talk", on: !t }) }, icon(t ? "stop" : "mic", 18)));
+    const s = document.getElementById("sending"); s.textContent = S.sending; s.title = S.sending; return;
+  }
+  const { level, caption, ...seen } = S; const key = JSON.stringify([page, pane, copied, query, picked, shown, tab, tasks.length, tasks[0], past, meeting, page === "settings" ? [seen, apps, mics, login, version, taken, recording] : [seen.meeting, seen.live, seen.answer, seen.modes]]);
+  if (page === "history") part(main, key, drawHistory); else if (page === "meetings") part(main, key, drawMeetings);
+  else part(main, key, () => { const [title, ...cards] = PANE[pane](); return h("div.page", {}, h("div", {}, h("h1", {}, title), cards)); });
+}
+function hear(m) {
+  if (m.state) { if (S && S.meeting.phase === "off" && m.state.meeting.phase !== "off") shown = "now"; S = m.state; } const n = m.news; if (n) { if (n.is === "history") tasks = n.tasks; if (n.is === "meetings") { past = n.list; if (S && S.meeting.phase === "off" && (shown === "now" || !shown)) { shown = past.length ? past[0].id : null; if (shown) send({ do: "meeting", id: shown }); } }
+    if (n.is === "meeting") meeting = n; if (n.is === "lists") { apps = n.apps; mics = n.mics; login = n.login; version = n.version; taken = n.taken; } if (n.is === "page") return go(n.page, n.pane); }
+  draw();
+}
+addEventListener("resize", () => page === "home" && draw());
+setInterval(() => { for (const e of document.querySelectorAll("[data-since]")) e.textContent = clock(+e.dataset.since); }, 500);
+if (host) host.addEventListener("message", e => hear(e.data)); window.hear = hear;
+document.addEventListener("contextmenu", e => { if (!e.target.closest(".select,input")) e.preventDefault(); });
+send({ do: "hello" });
+</script>
+</body>
+</html>
