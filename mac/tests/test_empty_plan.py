@@ -64,8 +64,11 @@ def test_an_empty_plan_says_why(monkeypatch, body, says):
 
 def test_thinking_off_also_sends_the_chat_template_switches():
     # synthetic.new ignores reasoning_effort "none"; these turn thinking off there.
-    p = OpenAICompatibleProvider("m", None, "https://example.invalid", reasoning_effort="none")
-    assert p.payload([], [], 600)["chat_template_kwargs"] == {"thinking": False, "enable_thinking": False}
+    for effort in ("none", "no_think", "off"):
+        body = OpenAICompatibleProvider("m", None, "https://example.invalid", reasoning_effort=effort).payload([], [], 600)
+        assert body["reasoning_effort"] == "none"
+        assert body["chat_template_kwargs"] == {"thinking": False, "enable_thinking": False}
+        assert body["enable_thinking"] is False
     for effort in ("low", ""):
         p = OpenAICompatibleProvider("m", None, "https://example.invalid", reasoning_effort=effort)
         assert "chat_template_kwargs" not in p.payload([], [], 600)
@@ -74,8 +77,9 @@ def test_thinking_off_also_sends_the_chat_template_switches():
 def test_thinking_on_gets_room_to_answer():
     from handsfree.providers.openai_compatible import THINKING_ROOM
 
-    # "none" turns thinking off with the template switches: no extra room.
-    for effort, room in (("low", THINKING_ROOM), ("high", THINKING_ROOM), ("none", 0), ("", 0)):
+    # The local Qwen still thinks after "none"/"no_think", so those turns
+    # keep the same extra room as an explicit thinking effort.
+    for effort, room in (("low", THINKING_ROOM), ("high", THINKING_ROOM), ("none", THINKING_ROOM), ("no_think", THINKING_ROOM), ("", 0)):
         p = OpenAICompatibleProvider("m", None, "https://example.invalid", reasoning_effort=effort)
         assert p.payload([], [], 600)["max_tokens"] == 600 + room
 

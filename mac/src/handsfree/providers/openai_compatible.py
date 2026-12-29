@@ -20,16 +20,19 @@ OLLAMA_PORT = 11434
 # whichever this Ollama version reads takes effect.
 OLLAMA_THINK_OFF = {"reasoning_effort": "none", "think": False}
 # Most servers count thinking against max_tokens. A thinking model can spend
-# the planner's whole budget thinking and write no command, so an effort that
-# asks for thinking ("low", "medium", ...) gets this much more room. "none"
-# gets none: with the template switches below, models stop thinking. Only a
-# ceiling: a model that thinks less answers just as fast.
+# the planner's whole budget thinking and write no command, so every effort
+# gets this much more room. The local Qwen still thinks after "none" and the
+# template switches, and a vision turn can fill 600 tokens before it writes.
+# Only a ceiling: a model that thinks less answers just as fast.
 THINKING_ROOM = 2048
 # Thinking off for chat templates: "thinking" (DeepSeek V3.1+, Kimi) and
 # "enable_thinking" (Qwen3, GLM). Many servers (synthetic.new among them)
 # ignore reasoning_effort "none" but honor these; llama.cpp and vLLM pass
 # them to the template, where a name the template does not use is ignored.
 TEMPLATE_THINK_OFF = {"thinking": False, "enable_thinking": False}
+# Config values that mean thinking stays off. "no_think" is the local Qwen
+# switch; a server that ignores that word still gets "none" and the template.
+THINK_OFF_EFFORTS = frozenset({"none", "no_think", "off"})
 SELF_HOSTED_VENDORS = frozenset({"openai-compatible", "lmstudio", "vllm", "ollama", "local-planner", "meetings"})
 # Where servers stream a thinking model's reasoning (never shown or run).
 REASONING_FIELDS = ("reasoning_content", "reasoning")
@@ -109,11 +112,19 @@ class OpenAICompatibleProvider:
         if self.think_off:
             p.update(OLLAMA_THINK_OFF)
         elif self.reasoning_effort:
-            p["reasoning_effort"] = self.reasoning_effort
-            if self.reasoning_effort.lower() == "none":
+            effort = self.reasoning_effort.lower()
+            if effort in THINK_OFF_EFFORTS:
+                # "no_think" alone left this Qwen server thinking until the
+                # planner wrote no command. "none" plus the template switches
+                # ask it to stop; this server still thinks, so the command
+                # still needs the extra room below.
+                p["reasoning_effort"] = "none"
                 p["chat_template_kwargs"] = dict(TEMPLATE_THINK_OFF)
+                p["enable_thinking"] = False
+                p["thinking"] = False
             else:
-                p["max_tokens"] = max_tokens + THINKING_ROOM
+                p["reasoning_effort"] = self.reasoning_effort
+            p["max_tokens"] = max_tokens + THINKING_ROOM
         return p
 
     async def stream(

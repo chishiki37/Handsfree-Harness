@@ -405,6 +405,7 @@ class Session:
         self._history = []  # (brain clock, mode, request, result, from_user)
         self.guide_history = []  # Guide mode: (question, what was said and shown), oldest first
         self.planning = None  # the Brain of the running task, for draw.event feedback
+        self.replies = {}  # task id -> last say/answer text, for the phone Remote tab
         self.draw_notes = []  # draw.event feedback that arrived between tasks (next task's hints)
         self.guard_refresh = None
         self.guard_stopped = False
@@ -1020,7 +1021,19 @@ class Session:
             d["outcome"] = "needs_input" if t.id in self.asked else "completed"
         else:
             d["outcome"] = None
+        # The phone shows this text. The done note is only a short summary,
+        # and outcome is a status word, not what Handsfree said.
+        d["reply"] = self.task_reply(t)
         return d
+
+    def task_reply(self, t):
+        """Last say or answer line for this task, while it runs and after."""
+        if t is None:
+            return ""
+        running = self.planning
+        if running is not None and t.id == self.current and getattr(running, "said", None):
+            return running.said[-1]
+        return self.replies.get(t.id, "")
 
     async def publish_tasks(self, completed=None, candidate=None):
         if self.ws is None:
@@ -1387,6 +1400,8 @@ class Session:
                                 await self.harness.arm(b, routine.request)
                             result = await b.run(routine.request)
                 finally:
+                    if getattr(b, "said", None):
+                        self.replies[t.id] = b.said[-1]
                     self.planning = None
                     if self.harness is not None:
                         self.harness.finish(b, t.title, result)
