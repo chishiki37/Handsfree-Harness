@@ -64,8 +64,9 @@ def test_the_mcp_status_says_how_a_task_ended(status, summary, outcome, state):
         await finish(session, task, status, summary)
         for got in (await session.call("task_status", id=task.id), (await session.call("tasks"))[0]):
             assert got["outcome"] == outcome and got["state"] == state and got["task_id"] == task.id
-        # The app's task.updated is unchanged: no outcome there.
-        assert "outcome" not in session.describe(session.tasks.get(task.id))
+        # The app's task.updated is unchanged: no outcome or reply there.
+        described = session.describe(session.tasks.get(task.id))
+        assert "outcome" not in described and "reply" not in described
 
     with_session(body)
 

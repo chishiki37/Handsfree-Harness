@@ -20,10 +20,10 @@ OLLAMA_PORT = 11434
 # whichever this Ollama version reads takes effect.
 OLLAMA_THINK_OFF = {"reasoning_effort": "none", "think": False}
 # Most servers count thinking against max_tokens. A thinking model can spend
-# the planner's whole budget thinking and write no command, so an effort that
-# asks for thinking ("low", "medium", ...) gets this much more room. "none"
-# gets none: with the template switches below, models stop thinking. Only a
-# ceiling: a model that thinks less answers just as fast.
+# the planner's whole budget thinking and write no command, so every effort
+# gets this much more room. The local Qwen still thinks after "none" and the
+# template switches, and a vision turn can fill 600 tokens before it writes.
+# Only a ceiling: a model that thinks less answers just as fast.
 THINKING_ROOM = 2048
 # Thinking off for chat templates: "thinking" (DeepSeek V3.1+, Kimi) and
 # "enable_thinking" (Qwen3, GLM). Many servers (synthetic.new among them)
@@ -116,14 +116,15 @@ class OpenAICompatibleProvider:
             if effort in THINK_OFF_EFFORTS:
                 # "no_think" alone left this Qwen server thinking until the
                 # planner wrote no command. "none" plus the template switches
-                # is what actually stops it.
+                # ask it to stop; this server still thinks, so the command
+                # still needs the extra room below.
                 p["reasoning_effort"] = "none"
                 p["chat_template_kwargs"] = dict(TEMPLATE_THINK_OFF)
                 p["enable_thinking"] = False
                 p["thinking"] = False
             else:
                 p["reasoning_effort"] = self.reasoning_effort
-                p["max_tokens"] = max_tokens + THINKING_ROOM
+            p["max_tokens"] = max_tokens + THINKING_ROOM
         return p
 
     async def stream(

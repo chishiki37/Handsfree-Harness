@@ -77,8 +77,9 @@ def test_thinking_off_also_sends_the_chat_template_switches():
 def test_thinking_on_gets_room_to_answer():
     from handsfree.providers.openai_compatible import THINKING_ROOM
 
-    # "none" turns thinking off with the template switches: no extra room.
-    for effort, room in (("low", THINKING_ROOM), ("high", THINKING_ROOM), ("none", 0), ("no_think", 0), ("", 0)):
+    # The local Qwen still thinks after "none"/"no_think", so those turns
+    # keep the same extra room as an explicit thinking effort.
+    for effort, room in (("low", THINKING_ROOM), ("high", THINKING_ROOM), ("none", THINKING_ROOM), ("no_think", THINKING_ROOM), ("", 0)):
         p = OpenAICompatibleProvider("m", None, "https://example.invalid", reasoning_effort=effort)
         assert p.payload([], [], 600)["max_tokens"] == 600 + room
 

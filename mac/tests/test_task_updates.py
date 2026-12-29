@@ -17,7 +17,7 @@ def app_fields(mcp):
     (public #1164), task.updated does not."""
     if isinstance(mcp, list):
         return [app_fields(t) for t in mcp]
-    return {k: v for k, v in mcp.items() if k != "outcome"}
+    return {k: v for k, v in mcp.items() if k not in ("outcome", "reply")}
 
 
 @asynccontextmanager
