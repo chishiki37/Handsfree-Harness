@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 
 from ..config import load_config
 from ..server import Session, socket_path
+from . import app_settings
 
 Mode = Literal["dry-run", "background", "drive", "guide"]
 
@@ -201,7 +202,39 @@ def build(bridge=None, host="127.0.0.1", port=8886, *, http=False):
     @m.tool()
     async def handsfree_set_mode(mode: Mode) -> dict:
         """Select a supported input mode while idle. Only the app can grant drive consent."""
+        if app_settings.SOCK.exists():
+            return await asyncio.to_thread(app_settings.call, "set", mode=mode)
         return await bridge.call("set_mode", mode=mode)
+
+    @m.tool()
+    async def handsfree_settings() -> dict:
+        """Read the settings the Mac Handsfree app is using: mode, Drive, confirmations, Live and the bar."""
+        return await asyncio.to_thread(app_settings.call, "get")
+
+    @m.tool()
+    async def handsfree_update_settings(
+        mode: Mode | None = None,
+        drive_consent: bool | None = None,
+        confirm_risky: bool | None = None,
+        countdown: int | None = None,
+        speed: float | None = None,
+        live: bool | None = None,
+        show_bar: bool | None = None,
+        drawing: bool | None = None,
+    ) -> dict:
+        """Update the Mac Handsfree app settings. The app applies them, so its own controls stay in sync."""
+        return await asyncio.to_thread(
+            app_settings.call,
+            "set",
+            mode=mode,
+            drive_consent=drive_consent,
+            confirm_risky=confirm_risky,
+            countdown=countdown,
+            speed=speed,
+            live=live,
+            show_bar=show_bar,
+            drawing=drawing,
+        )
 
     return m
 

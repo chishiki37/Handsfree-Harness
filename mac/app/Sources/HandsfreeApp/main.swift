@@ -110,6 +110,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         state.overlay.show()
         state.reopenBox()
+        AppSettingsControl.shared.start(state: state)
         indicatorObserver = state.$status.combineLatest(state.$live, state.$captureMode, state.$privateApp)
             .combineLatest(state.$label, state.$listening)
             .sink { [weak self] _ in

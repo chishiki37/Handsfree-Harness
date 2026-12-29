@@ -30,6 +30,9 @@ THINKING_ROOM = 2048
 # ignore reasoning_effort "none" but honor these; llama.cpp and vLLM pass
 # them to the template, where a name the template does not use is ignored.
 TEMPLATE_THINK_OFF = {"thinking": False, "enable_thinking": False}
+# Config values that mean thinking stays off. "no_think" is the local Qwen
+# switch; a server that ignores that word still gets "none" and the template.
+THINK_OFF_EFFORTS = frozenset({"none", "no_think", "off"})
 SELF_HOSTED_VENDORS = frozenset({"openai-compatible", "lmstudio", "vllm", "ollama", "local-planner", "meetings"})
 # Where servers stream a thinking model's reasoning (never shown or run).
 REASONING_FIELDS = ("reasoning_content", "reasoning")
@@ -109,10 +112,17 @@ class OpenAICompatibleProvider:
         if self.think_off:
             p.update(OLLAMA_THINK_OFF)
         elif self.reasoning_effort:
-            p["reasoning_effort"] = self.reasoning_effort
-            if self.reasoning_effort.lower() == "none":
+            effort = self.reasoning_effort.lower()
+            if effort in THINK_OFF_EFFORTS:
+                # "no_think" alone left this Qwen server thinking until the
+                # planner wrote no command. "none" plus the template switches
+                # is what actually stops it.
+                p["reasoning_effort"] = "none"
                 p["chat_template_kwargs"] = dict(TEMPLATE_THINK_OFF)
+                p["enable_thinking"] = False
+                p["thinking"] = False
             else:
+                p["reasoning_effort"] = self.reasoning_effort
                 p["max_tokens"] = max_tokens + THINKING_ROOM
         return p
 
