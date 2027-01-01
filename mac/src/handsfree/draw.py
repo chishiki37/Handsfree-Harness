@@ -202,6 +202,27 @@ def tokens(rest: str) -> list[str] | Bad:
         i = m.end()
 
 
+# Said to a model whose `answer` could not be read (the reason itself is the Rust parser's too).
+WRITE_ANSWER = (
+    'Write the whole text in double quotes, as answer "the text": \\n for a new line, \\" for a quote inside it, '
+    "apostrophes as they are"
+)
+# `answer` with its text in quotes, or with a place or an element before it.
+_PLACED = re.compile(r'''["']|\u201c|@|#\d+[\s,]*(?:["'\u201c]|$)|-?\d+(?:\.\d+)?(?:[\s,]+-?\d+(?:\.\d+)?)*(?:[\s,]+["'\u201c]|[\s,]*$)''')
+
+
+def _bare(rest: str) -> str:
+    """The text of an `answer` written without quotes, or ""."""
+    body = rest.lstrip(":").strip()
+    return "" if not body or _PLACED.match(body.lstrip(", \t:")) else body
+
+
+def quoted(text: str) -> str:
+    """In double quotes, as the grammar reads it; a written \\n stays a new line."""
+    text = text.replace("\\n", "\n").replace('\\"', '"')
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n") + '"'
+
+
 def _quoted(t: str) -> bool:
     return len(t) >= 2 and t[0] in "\"'" and t[-1] == t[0]
 
@@ -299,6 +320,10 @@ def parse(verb: str, verb_word: str, rest: str, raw: str, index: int, in_bounds,
 
     if verb == "clear":
         return command_cls("clear", {}, "clear", index, source=raw if raw != "clear" else None) if not rest else None
+    if verb == "answer" and not prose_ok and (body := _bare(rest)):
+        # The text itself, before anything in it is taken for a quote: the
+        # apostrophe of "my mom's house" opened one that never closed.
+        rest = quoted(body)
     toks = tokens(rest)
     if isinstance(toks, Bad):
         return bad(toks.reason)
@@ -315,8 +340,7 @@ def parse(verb: str, verb_word: str, rest: str, raw: str, index: int, in_bounds,
     )
     if verb == "answer" and toks and not starts and not prose_ok:
         # `answer The menu is at the top` (lowercase verb): the rest is the text.
-        body = rest.lstrip(":").strip().replace('"', '\\"')
-        toks, starts = ['"' + body + '"'], True
+        toks, starts = [quoted(rest.lstrip(":").strip())], True
     if not starts:
         return None
     args: dict[str, Any] = {}

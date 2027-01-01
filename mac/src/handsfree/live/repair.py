@@ -27,7 +27,8 @@ from __future__ import annotations
 import json
 import re
 
-from ..commands import split_commands
+from ..commands import VERBS, parse_line, quote, split_commands
+from ..draw import ALL_DRAW_VERBS, MAX_ANSWER
 
 NOTCH_PX = 120  # instant.py: one scroll notch in screenshot pixels
 PAGE = 0.85  # instant.py: a page is 85% of the frame height
@@ -330,3 +331,45 @@ def draw_lines(lines) -> list[str]:
         rest = [line for line in out if not _LABELLED.fullmatch(line) and line.split()[0] != "circle"]
         return [*rest, 'answer "' + "\\n".join("- " + m.group(2) for m in notes) + '"']
     return out
+
+
+_ANSWER = re.compile(r'answer\b\s*:?\s*((?:@"[^"]*"|@t\d+|#\d+|\d+[\s,]+\d+)\s+(?=["\u201c]))?(.*)', re.S | re.I)
+_OPTIONS = re.compile(r"(?:\s+[a-z_]+=\S+)*\s*")
+
+
+def draw_items(lines) -> list[str]:
+    """What a draw call was given, one drawing in each item. A text of several
+    lines belongs to the `answer` before it: cut at its line breaks, a list of
+    the numbers from one to ten was refused four times (1 January 2027)."""
+    whole = isinstance(lines, str)
+    out: list[str] = []
+    for item in lines.splitlines() if whole else [str(x) for x in lines]:
+        word = (item.split(None, 1) or [""])[0].lower().strip(":")
+        known = word in ALL_DRAW_VERBS or word in VERBS
+        if out and not known and (m := _ANSWER.fullmatch(out[-1])):
+            text = m.group(2).strip()
+            if whole or text[:1] in ("\"", "\u201c") and (len(text) < 2 or text[-1] not in "\"\u201d"):
+                out[-1] += "\n" + item
+                continue
+        out.append(item)
+    return [item.strip() for item in out if item.strip()]
+
+
+def drawable(line: str) -> str:
+    """`line` with its text in the quotes and escapes the grammar wants, when it
+    cannot be read as it is: real line breaks, or quotes inside the quotes."""
+    if "\n" not in line and parse_line(line) is not None and not hasattr(parse_line(line), "reason"):
+        return line
+    m = _ANSWER.fullmatch(line)
+    if m is None:
+        return re.sub(r"\s*\n\s*", r"\\n", line)
+    text = m.group(2).strip()
+    if text[:1] in ("\"", "\u201c"):
+        end = max(text.rfind("\""), text.rfind("\u201d"))
+        text = text[1:end] if end > 0 and _OPTIONS.fullmatch(text[end + 1 :]) else text[1:]
+    if not text.strip():
+        return line
+    text = text.replace("\\n", "\n").replace('\\"', '"')
+    if len(text) > MAX_ANSWER:
+        text = text[: MAX_ANSWER - 2].rsplit(None, 1)[0] + " \u2026"
+    return f"answer {m.group(1) or ''}{quote(text)}"

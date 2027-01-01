@@ -332,6 +332,50 @@ fn options(verb: &str, opts: &[String]) -> Result<Map<String, Value>, String> {
 }
 
 /// One draw line, or None for prose ("Label the field", "Step 1: open it").
+/// The text of an `answer` written without quotes, in quotes; None when its
+/// text is quoted already, or has a place or an element before it.
+fn bare(rest: &str) -> Option<String> {
+    let body = strip(rest.trim_start_matches(':')).to_string();
+    let sep = |c: char| is_space(c) || c == ',';
+    let quote = |c: char| matches!(c, '"' | '\'' | '\u{201c}');
+    let start = body.trim_start_matches(|c| matches!(c, ',' | ' ' | '\t' | ':'));
+    let first = start.chars().next()?;
+    if quote(first) || first == '@' {
+        return None;
+    }
+    let ends = |s: &str| {
+        let after = s.trim_start_matches(sep);
+        after.is_empty() || after.starts_with(quote)
+    };
+    if let Some(n) = start.strip_prefix('#') {
+        let after = n.trim_start_matches(|c: char| c.is_numeric());
+        if after.len() < n.len() && ends(after) {
+            return None;
+        }
+    }
+    let mut left = start;
+    let mut numbers = 0;
+    loop {
+        let word = left.split(|c: char| sep(c) || quote(c)).next().unwrap_or("");
+        if word.is_empty() || number(word).is_none() {
+            break;
+        }
+        numbers += 1;
+        left = left[word.len()..].trim_start_matches(sep);
+    }
+    if numbers > 0 && ends(left) {
+        return None;
+    }
+    Some(in_quotes(&body))
+}
+
+/// In double quotes, as the grammar reads it; a written \\n stays a new line.
+fn in_quotes(text: &str) -> String {
+    let text = text.replace("\\n", "\n").replace("\\\"", "\"");
+    let text = text.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
+    format!("\"{text}\"")
+}
+
 pub fn parse(
     verb: &str,
     verb_word: &str,
@@ -353,7 +397,10 @@ pub fn parse(
         }
         return Some(Parsed::Command(c));
     }
-    let mut toks = match tokens(rest) {
+    // The text itself, before anything in it is taken for a quote: the
+    // apostrophe of "my mom's house" opened one that never closed.
+    let whole = if verb == "answer" && !prose_ok { bare(rest) } else { None };
+    let mut toks = match tokens(whole.as_deref().unwrap_or(rest)) {
         Ok(t) => t,
         Err(e) => return bad(e.into()),
     };
@@ -372,8 +419,7 @@ pub fn parse(
             || (verb == "erase" && first.starts_with('@')));
     if verb == "answer" && !toks.is_empty() && !starts && !prose_ok {
         // `answer The menu is at the top` (lowercase verb): the rest is the text.
-        let body = strip(rest.trim_start_matches(':')).replace('"', "\\\"");
-        toks = vec![format!("\"{body}\"")];
+        toks = vec![in_quotes(&strip(rest.trim_start_matches(':')))];
         starts = true;
     }
     if !starts {

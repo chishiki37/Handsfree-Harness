@@ -42,7 +42,7 @@ from ..types import Frame, ToolSpec
 from .base import PER_MINUTE, LiveBackend, LiveEvent, Usage
 from . import collect, guides, learn, pointing, quick, reading, said_app
 from .composite import View
-from .repair import ANYWHERE, draw_lines, normalize_act_args, repair_lines, salvage_args, tool_alias
+from .repair import ANYWHERE, draw_items, draw_lines, drawable, normalize_act_args, repair_lines, salvage_args, tool_alias
 from .resolve import Found, Resolver, describe, match_ax, section
 
 
@@ -2417,8 +2417,7 @@ class LiveAgent:
     async def tool_draw(self, lines: list[str] | str = ()) -> dict:
         """Draw lines only (draw.py), through the same path as act: the brain's
         draw limits, the client's checks. @"target" becomes its centre."""
-        if isinstance(lines, str):
-            lines = [l for l in lines.splitlines() if l.strip()]
+        lines = draw_items(lines)
         if not lines:
             return {"ok": False, "error": "no lines"}
         if self.lenient and self.looser:
@@ -2437,10 +2436,13 @@ class LiveAgent:
                 if desc:
                     self._ref(f)
                 line = line[: m.start()] + f"{f.x} {f.y}" + line[m.end() :]
+            line = drawable(line)
             p = parse_line(line, width=frame.width if frame else None, height=frame.height if frame else None)
             if not isinstance(p, Command) or p.verb not in draw.ALL_DRAW_VERBS:
+                # The reason first: after a long text it was cut off, and the same line came again.
                 reason = p.reason if isinstance(p, Rejected) else "not a draw line"
-                return {"ok": False, "error": f"{line!r}: {reason}"}
+                how = f" {draw.WRITE_ANSWER}." if line.lower().startswith("answer") else ""
+                return {"ok": False, "error": f"{reason}.{how} Nothing was drawn for {line[:120]!r}"}
             ready.append(p.raw)
         denials = self.denials
         async with self.act_lock:

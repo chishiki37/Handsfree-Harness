@@ -2024,7 +2024,8 @@ class Brain:
                     continue
                 if isinstance(p, Rejected):
                     self.print(f"rejected: {p.raw!r} ({p.reason})")
-                    self.feedback.append(f"rejected {p.raw!r}: {p.reason}")
+                    how = f". {draw.WRITE_ANSWER}" if p.raw.lower().startswith("answer") else ""
+                    self.feedback.append(f"rejected {p.raw[:160]!r}: {p.reason}{how}")
                     self._log("rejected", raw=p.raw, reason=p.reason)
                     rejected = True
                     continue

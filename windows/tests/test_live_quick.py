@@ -605,17 +605,17 @@ def test_act_lines_written_as_the_reply_run_as_the_call_they_meant(monkeypatch):
 
 def test_a_model_going_in_circles_is_stopped_and_the_user_told(monkeypatch):
     async def run():
-        replies = [act(['click @"x"'], call_id=f"c{i}") for i in range(local_omni.STALLED_STEPS)]
+        replies = [act(['click @"x"'], call_id=f"c{i}") for i in range(local_omni.SAME_TRIES)]
         b, chat = backend(monkeypatch, *replies, heard=["click x"])
         await speak(b)
-        for i in range(local_omni.STALLED_STEPS):
+        for i in range(local_omni.SAME_TRIES):
             await settle(b)
             await b.send_tool_result(f"c{i}", "act", {"ok": False, "done": [], "error": "could not find 'x'"})
         await settle(b)
         return len(chat.payloads), drain(b)
 
     n, events = asyncio.run(run())
-    assert n == local_omni.STALLED_STEPS
+    assert n == local_omni.SAME_TRIES
     assert [e.text for e in events if e.kind == "transcript_out"][-1] == local_omni.STUCK
     assert events[-1] == LiveEvent("turn_complete")
 

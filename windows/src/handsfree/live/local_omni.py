@@ -215,6 +215,8 @@ AFTER_OK = (
     f"{NOTE} The screen after your action. If the request needs more steps, call act now with all the "
     "remaining steps. If it is finished, say so in a few words."
 )
+SAME_TRIES = 3  # the same call refused this often is refused again the next time
+NOT_DRAWN = "I couldn't put that on your screen. Ask me again in another way, or ask me to say it."
 AFTER_QUESTION = (
     f"{NOTE} The screen after your action. The user asked a question and has had no answer yet: answer it now, "
     "in words."
@@ -469,6 +471,8 @@ class LocalOmniBackend:
         self._went_on = False  # this turn began within PAUSE_MS of the one before
         self._piece: tuple[str, dict, bytes] | None = None  # the last request: words, message, audio
         self._unanswered = False  # "done", but the user asked a question and got no words
+        self._same_calls: tuple = ()  # the last reply's calls, and how often in a row they came
+        self._same_times = 0
         self._new_count()
         # The request in progress, for `learned`: every act call and how it went.
         self._made: dict[str, tuple[list[str], bool]] = {}  # call id -> (lines, read without the model)
@@ -844,6 +848,18 @@ class LocalOmniBackend:
         and go on, unless that reply already finished the request."""
         if self._final and not self._failed and not self._notes:
             return  # the request is finished: no second model call to look at it
+        if self._failed and self._same_times >= SAME_TRIES:
+            # 18 times the same card, for a minute, with nothing said (2 January 2027).
+            drew = all(name == "draw" for name, _ in self._same_calls)
+            _log(f"the same call failed {self._same_times} times in a row")
+            if not drew and await self._hand_over("the same step kept failing"):
+                return
+            told = NOT_DRAWN if drew else STUCK
+            self._ended = "stuck"
+            self._history.append({"role": "assistant", "content": told})
+            await self._q.put(LiveEvent("transcript_out", text=told))
+            await self._q.put(LiveEvent("turn_complete"))
+            return
         nowhere = self._going_nowhere()
         why = f"it was getting nowhere: {nowhere}" if nowhere else "it takes more steps"
         if (nowhere or self._steps >= MAX_STEPS) and await self._hand_over(why):
@@ -967,6 +983,7 @@ class LocalOmniBackend:
         if self._deep or not self.planner or self._handed:
             return False
         self._handed = True
+        self._same_calls, self._same_times = (), 0
         note = HANDED_OVER + self._go_deep()
         if self._asked:
             note += f" The request was: {self._asked[:300]!r}."
@@ -1089,6 +1106,7 @@ class LocalOmniBackend:
         self._cut, self._cut_text = False, ""
         self._steps, self._final, self._failed, self._nudged = 0, False, False, False
         self._asked, self._unanswered = asked, False
+        self._same_calls, self._same_times = (), 0
         self._deep = self._handed = False
         self._voice = self._voice_msg = None  # the last request's audio goes with it
         self._part = self._part_msg = None
@@ -1712,6 +1730,9 @@ class LocalOmniBackend:
             self._repeats = 0
             self._calls = tuple((c["name"], _lines_of(c["arguments"]) or c["arguments"].strip()) for c in found)
             self._call_changes = self._changed()
+            same = tuple((c["name"], c["arguments"].strip()) for c in found)
+            self._same_times = self._same_times + 1 if same == self._same_calls else 1
+            self._same_calls = same
             # The request ends with this reply when every act call says so and
             # nothing else was asked for (a find or check wants its answer read).
             final = any(c["name"] == "act" for c in found)
