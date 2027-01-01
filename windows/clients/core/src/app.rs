@@ -47,6 +47,8 @@ pub enum Cmd {
         on: bool,
     },
     ToggleMute,
+    /// Stop the reply that is being read out. The next one is read again.
+    Hush,
     /// One spoken request: open the microphone, then close it and send.
     Talk {
         on: bool,
@@ -652,6 +654,10 @@ impl<P: Platform> App<P> {
             Cmd::ToggleLive => self.set_live(!(self.live || self.live_since.is_some())),
             Cmd::Mute { on } => self.mute(on),
             Cmd::ToggleMute => self.mute(!self.muted),
+            Cmd::Hush => {
+                self.p.hush();
+                Ok(())
+            }
             Cmd::Talk { on } => self.set_talk(on),
             Cmd::Fresh => match (&mut self.client, self.live) {
                 (Some(c), true) => c.fresh_topic(),
@@ -879,8 +885,6 @@ impl<P: Platform> App<P> {
         }
         if !self.settings.aloud && was.aloud {
             self.p.hush();
-        } else if self.settings.aloud && !was.aloud && self.meeting.phase == "off" {
-            self.p.speak("I will read replies out loud.");
         }
         if self.settings.reach != was.reach {
             self.gate = Gate::new(self.live_reach());

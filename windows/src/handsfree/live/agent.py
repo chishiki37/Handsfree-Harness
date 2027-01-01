@@ -20,6 +20,7 @@ import json
 import re
 import sys
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from io import BytesIO
 from typing import Any
@@ -27,18 +28,22 @@ from typing import Any
 from PIL import Image, ImageChops
 
 from .. import apps, draw
-from ..audio.utterance import is_stop, live_switch, new_topic
+from ..audio.utterance import calls_off, is_stop, live_switch, new_topic
 from ..commands import POINTER, VERB_ALIASES, Command, Rejected, parse_line, quote
 from ..open_links import SCHEME
 from ..decide.base import Question
 from ..harness import masked
 from ..harness.phrases import for_app as harness_for_app
+from ..instant import pointer_in_frame
 from ..platforms import resolve_platform
+from ..providers.openai_compatible import default_effort
+from ..safety import egress
 from ..types import Frame, ToolSpec
 from .base import PER_MINUTE, LiveBackend, LiveEvent, Usage
-from . import collect, guides, learn, quick
-from .repair import ANYWHERE, normalize_act_args, repair_lines, salvage_args, tool_alias
-from .resolve import Found, Resolver, match_ax, section
+from . import collect, guides, learn, pointing, quick, reading, said_app
+from .composite import View
+from .repair import ANYWHERE, draw_lines, normalize_act_args, repair_lines, salvage_args, tool_alias
+from .resolve import Found, Resolver, describe, match_ax, section
 
 
 def live_prompt(platform: str | None = None, *, delegate: bool = True) -> str:
@@ -123,6 +128,16 @@ NOT_PLAYING = float("-inf")
 NEW_TOPIC = "New topic. What would you like to do?"
 BARGED_IN = "stopped: the user started talking over you"
 HEARD_STOP = "refused: the user said stop; nothing runs until they ask again"
+# Full duplex (_not_yet)
+HARMLESS_VERBS = frozenset({"open", "scroll", "move", "wait"})
+CATCH_UP_S = 3.0
+SENTENCE_S = 8.0
+WINDOWS_EVERY_S = 2.0
+CATCHING_UP = (
+    "catching up: the picture you decided this on was old, so the lines in `left` did not run. Look at the newest "
+    "picture, then call act again if it is still right"
+)
+STILL_TALKING = "the user is still talking: nothing in `left` ran. Hear them out, then act on all of what they said"
 
 TOOLS = [
     ToolSpec(
@@ -349,6 +364,8 @@ def _line_verb(line: str) -> str:
 # screen of text it would run off the display, so the reply also goes on the
 # answer card, which scrolls and can be copied.
 CARD_CHARS = 1800
+ON_SCREEN, CANNOT_READ = "It's on your screen.", "I can't make that out."
+SAME_CARD_S = 20.0
 BUBBLE_MAX = 4000  # the same cap as an answer card's text
 
 
@@ -570,8 +587,64 @@ class _HarnessNotes:
         return self.agent.harness.h.lessons.forget(app)
 
 
+# Handing a job to the planner, on a full-duplex model
+WORDS_KEPT_S = 120.0
+APP_FIX_S = 600.0
+GO_ON_S = 900.0
+NOT_THERE = "I can't find that on the part of the page I can see."
+_RING = re.compile(r'(circle|box|highlight|ellipse)\s+@(t\d+)(?:\s+\d+)*(?:\s+(".*"))?\s*$', re.I)
+PIECES_S = 12.0  # said this shortly before: another piece of the same request
+READ_AGAIN_S = 90.0  # "What is it?" after an answer about the screen is about the screen
+_GO_ON = re.compile(r"\b(?:carry on|continue|go on|keep going|resume|pick up where)\b", re.I)
+_FOR_LATER = re.compile(
+    r"\b(?:later|remind|reminder|to-?do|tomorrow|tonight|next week|my list|task list|add (?:a |this |that )?task|note (?:it|this|that))\b",
+    re.I,
+)
+HEAR_NAME_S = 1.2  # how long an `open` waits for the user's words to be written down
+_OPENS_APP = re.compile(r'open\s+"([^"/:~]+)"\s*$', re.I)
+NOT_BEGUN_S = 45.0  # the planner's model has written nothing for this long: the user is told
+PLANNER_REPORTS = (
+    "The user is not reading along: only what you write in `say` and in the text of `done` is read to them. If they "
+    "want to know something, write done with the answer itself, in two to four sentences, from what you saw on the "
+    "screen. If the job names an app or a site to use, do the job there; if you cannot, say so in done. A back-and-forth "
+    "is one message at a time: send one, read the whole answer on the screens that follow, keep what it says with note, "
+    "and make the next message from it. Notes are all you remember of earlier screens. Write done only after the last "
+    "answer was read."
+)
+_DRAWS = re.compile(r"\b(?:draw|drawing|sketch|diagram|visuali[sz]e|visuali[sz]ation|whiteboard|mind ?map|paint)\b", re.I)
+DRAWING = (
+    " For a drawing, use Freeform unless another app is named: cmd+n makes a new board. A shape or a text box is added from "
+    "the toolbar. To write in one, double click it, look whether a caret is in it, and then type. Make a few labelled boxes "
+    "and lines, not a perfect picture. If the same step has failed twice, do it another way (a text box, a sticky note, a "
+    "menu); if nothing works, write done and say so."
+)
+_NEW_PAGES = (("docs", "document"), ("sheets", "spreadsheet"), ("slides", "presentation"))
+
+
+def _new_pages(text: str) -> str:
+    """The short way to a new Google file: it was looked for by way of the list of all of them."""
+    return "".join(
+        f' For a new Google {what}, open "https://{app}.new" and wait 4000: an empty one opens, ready to type in. Type '
+        "the whole text in one type line."
+        for app, what in _NEW_PAGES
+        if re.search(rf"\bgoogle {app[:-1]}s?\b", text, re.I)
+    )
+
+
+PLANNER_BEGAN = (
+    "The planner has only begun. You do not see its work and you do not know its result. Never say that it is done, and "
+    "never say what it found: Handsfree reads the result to the user when there is one. If the user asks how it is "
+    'going, call task with op "status".'
+)
+
+
+def _letters(text: str) -> str:
+    return "".join(ch for ch in text.lower() if ch.isalnum())
+
+
 class LiveAgent:
     lenient = False  # set per backend in __init__ (live/repair.py)
+    duplex = False  # the same: the backend listens while it talks
 
     def __init__(
         self,
@@ -612,6 +685,9 @@ class LiveAgent:
         self.metrics = LiveMetrics()
         self.refs: dict[str, Found] = {}
         self.tasks: set[asyncio.Task] = set()
+        # Who waits for a job of the planner to end. A stop ends the job, and the
+        # model must be told of that: these are cancelled only when Live closes.
+        self.watchers: set[asyncio.Task] = set()
         self._tool_tasks: dict[str, asyncio.Task] = {}
         self._cancelled_calls: set[str] = set()
         # Answers to finished calls by id (the newest 64): a call the
@@ -627,11 +703,29 @@ class LiveAgent:
         self.denials = 0
         self.last_act_t: float | None = None
         self.agent_text = ""
+        # Full duplex: what the user said since the last job was handed over, the
+        # app a call was put right to, and the job the planner has.
+        self._said: deque[tuple[float, str]] = deque(maxlen=12)
+        self._app_fix: tuple[float, str, str] | None = None
+        self._handed: tuple[int, str] | None = None
+        self._given_up: set[int] = set()
+        self._eyes = None  # the planner's model, when it looks and reads for this one
+        self._screen_words = ""  # the question being read, in one piece
+        self._read: deque[tuple[float, str, str]] = deque(maxlen=3)  # (when, question, answer) about the screen
+        self._told: deque[tuple[float, str, str]] = deque(maxlen=3)  # the same, answered by the Live model itself
+        self._carded = (0.0, "")  # when a card was last shown, and its letters
+        self._broken_off: tuple[float, str, list[str], list[str], dict | None] | None = None  # (when, job, steps, notes, parts)
+        self._left: dict | None = None  # the parts of the job that goes on (server/parts.py)
         self.user_text = ""
         self.closed = False
         # Full-duplex models (gemini-live-duplex-1) send no `interrupted` and
         # cancel no tool calls: the agent does both when the user talks.
         self.duplex = getattr(backend, "full_duplex", False) is True
+        # What was learned from MiniCPM-o and Muse Glimmer applies to them: any
+        # other model's lines are read as they always were.
+        self.looser = self.duplex or bool(default_effort(str(getattr(backend, "model", "") or "")))
+        if self.duplex and self.resolver is not None:
+            self.resolver.strict = True
         # A turn-based backend hands over each spoken turn as a transcript: a
         # turn that is only "stop" stops, as on a duplex model.
         self.turn_based = getattr(backend, "turn_based", False) is True
@@ -669,6 +763,8 @@ class LiveAgent:
         self._asked, self._asked_app, self._steps = "", "", []
         self._before: tuple | None = None
         self._vad = False  # this backend says when the user begins to speak
+        self._windows_t = -1e9  # when a duplex backend's picture last asked where the windows are
+        self._windows_ask: asyncio.Future | None = None
 
     # ---------------------------------------------------------------- lifecycle
     async def start(self) -> None:
@@ -692,6 +788,12 @@ class LiveAgent:
             if hasattr(self.backend, "changes"):
                 # Whether a step did anything on the screen (local_omni._going_nowhere).
                 self.backend.changes = lambda: self.s.ring.changes
+        if hasattr(self.backend, "view"):
+            self.backend.view = self._view  # a duplex backend makes one picture a second itself
+            if hasattr(self.backend, "reads") and (reader := self._reader()) is not None:
+                self.backend.reads = lambda question: self._read_screen(reader, question)
+                self.backend.about_screen = self._about_screen
+                self._eyes = reader
         cfg = getattr(self.s, "cfg", None)
         if self.turn_based and getattr(cfg, "live_learn", False) and getattr(cfg, "data_dir", ""):
             self.learner = learn.Learner(cfg.data_dir)
@@ -735,6 +837,8 @@ class LiveAgent:
                     file=sys.stderr,
                 )
         self.cancel_tools()
+        for t in list(self.watchers):
+            t.cancel()
         # A provider disconnect initiates shutdown from the event loop task itself.
         others = [t for t in self.loops if t is not asyncio.current_task()]
         for t in others:
@@ -751,7 +855,7 @@ class LiveAgent:
         alone: `task stop` is itself a tool and has to finish Session.stop
         and send its reply."""
         caller = asyncio.current_task()
-        cancelled = [t for t in list(self.tasks) if t is not caller and not t.done()]
+        cancelled = [t for t in list(self.tasks) if t is not caller and not t.done() and t not in self.watchers]
         for t in cancelled:
             t.cancel()
         return cancelled
@@ -1142,6 +1246,188 @@ class LiveAgent:
             )
         return "; ".join(out)
 
+    async def _view(self) -> View:
+        """What a duplex backend makes this second's picture of. Its frame is
+        None while nothing may be shown."""
+        s = self.s
+        f = s.ring.newest()
+        if f is None or getattr(s, "frames_held", None) is not None or self.frame_held(f):
+            return View(None)
+        now = time.monotonic()
+        if self.resolver.ax_query is not None and now - self._windows_t > WINDOWS_EVERY_S:
+            # Where the front app's windows are: asked beside the beat, never
+            # waited for, and not while a line is being run (it asks too).
+            if (self._windows_ask is None or self._windows_ask.done()) and not self.act_lock.locked():
+                self._windows_t = now
+                self._windows_ask = asyncio.ensure_future(self._ask_windows())
+        p = (getattr(s, "state", None) or {}).get("pointer")
+        at = None
+        if isinstance(p, dict):
+            at = pointer_in_frame(p.get("x"), p.get("y"), f, getattr(s, "displays", None) or {})
+        rect = f.meta.get("changed_rect")
+        changed = tuple(rect) if isinstance(rect, list) and len(rect) == 4 else None
+        return View(f, self._app_windows(f), at, changed)
+
+    def _reader(self):
+        """The planner's model, to read the screen for a Live model that sees
+        it small. Only one you host: the Live model is one too, and the screen
+        goes nowhere it did not go before."""
+        from ..providers import get_provider
+
+        cfg = getattr(self.s, "cfg", None)
+        spec = self._long_jobs() or str(getattr(cfg, "provider", "") or "")
+        try:
+            if not spec or spec.startswith("fake") or not egress.is_local("provider", spec, cfg):
+                return None
+            provider = get_provider(spec, cfg)
+        except Exception:
+            return None
+        return provider if getattr(provider, "supports_images", False) else None
+
+    def _about_screen(self, words: str) -> bool:
+        """Said to be answered by the reader. A long request comes in pieces
+        ("Can you flash the meaning" ... "of each word on the screen"), so what
+        came right before is tried with it."""
+        recent = bool(self._read) and time.monotonic() - self._read[-1][0] < READ_AGAIN_S
+        self._screen_words = ""
+        pointed = recent and pointing.to_point(self._read[-1][1], just_pointed=True)
+        whole = self._in_one(words)
+        for text in dict.fromkeys((words, whole)):
+            if pointing.to_point(text, just_pointed=pointed):
+                self._screen_words = whole
+                return True
+            if pointing.may_point(text):
+                self._screen_words = text
+                return True
+        for text in dict.fromkeys((words, whole)):
+            if reading.for_a_card(text) or reading.about_screen(text, just_answered=recent and text == words):
+                self._screen_words = self._in_one(words) if reading.for_a_card(self._in_one(words)) else text
+                return True
+        return False
+
+    def _in_one(self, words: str) -> str:
+        """`words` with the pieces said just before them, and not answered yet."""
+        if len(words.split()) < 3 and not reading.for_a_card(words) and "screen" not in words.lower():
+            return words  # "you", "Thank you.": as often as not a noise
+        now, since = time.monotonic(), self._read[-1][0] if self._read else 0.0
+        before = [text for at, text in self._said if now - at < PIECES_S and at > since and text != words.strip()]
+        return " ".join([*before[-3:], words])
+
+    async def _read_screen(self, provider, question: str) -> str:
+        view = await self._view()
+        if view.frame is None:
+            return "I can't see the screen right now."
+        if (resolve := getattr(provider, "resolve_model", None)) is not None:
+            await resolve()
+        now = time.monotonic()
+        heard, question = question, self._screen_words or question
+        pointed = bool(self._read) and now - self._read[-1][0] < READ_AGAIN_S and pointing.to_point(self._read[-1][1], just_pointed=True)
+        surely = pointing.to_point(question, just_pointed=pointed)
+        if not reading.for_a_card(question) and (surely or pointing.may_point(question)):
+            said = await self._point_out(provider, question, view.frame)
+            if said == NOT_THERE and not surely:
+                return ""  # "Where is Paris?": the Live model answers that itself
+            print(f"Live: looked for by {provider.name} in {time.monotonic() - now:.1f} s", file=sys.stderr, flush=True)
+            self._read.append((time.monotonic(), question, said))
+            return said
+        card = reading.for_a_card(question)
+        told = self._told[-1] if card and self._told and now - self._told[-1][0] < READ_AGAIN_S else None
+        if told is not None and self._read and self._read[-1][0] > told[0]:
+            told = None  # something was read since: "it" is that
+        if told is not None and reading.flash_it(heard) and reading.was_question(told[1]):
+            # It was answered a moment ago. The reader never heard that answer:
+            # it looked for "it" on the screen and gave up (1 January 2027).
+            return await self._show_card(told[2])
+        known = [*self._read, *self._told] if card else self._read
+        before = [(q, a) for at, q, a in sorted(known) if now - at < READ_AGAIN_S]
+        said = await reading.answer(provider, question, view.frame, view.pointer, before, card=card)
+        print(f"Live: read by {provider.name} in {time.monotonic() - now:.1f} s", file=sys.stderr, flush=True)
+        if said:
+            self._read.append((time.monotonic(), question, said))
+        if not said and told is not None and reading.was_question(told[1]):
+            said = told[2]
+        if not said:
+            return CANNOT_READ
+        if not card:
+            return said
+        return await self._show_card(said)
+
+    async def _show_card(self, said: str) -> str:
+        out = await self.tool_draw(["answer " + quote(said)])
+        if out.get("ok"):
+            self._carded = (time.monotonic(), _letters(said))
+        print(f"Live: on the screen as a card: {'ok' if out.get('ok') else out.get('error') or out.get('done')}", file=sys.stderr, flush=True)
+        return ON_SCREEN if out.get("ok") else f"I couldn't put it on the screen, so here it is. {said}"
+
+    async def _point_out(self, provider, question: str, frame: Frame) -> str:
+        """Shows where something is, and says what is there; or says that it is not."""
+        controls = None
+        if self.resolver.ax_query is not None:
+            try:
+                controls = await self.resolver.ax_query()
+            except Exception:
+                controls = None
+        box = pointing.named_exactly(question, controls or [], lambda c: [str(c[k]) for k in ("label", "title", "value", "desc") if c.get(k)])
+        found = [("", box)] if box else await self._look_for(provider, question, frame, controls)
+        if not found:
+            return NOT_THERE
+        now = self.s.ring.newest()
+        if any([await asyncio.to_thread(pointing.moved, frame, now, b) for _, b in found]):
+            return "The page moved while I was looking. Please ask me again."
+        marks = [pointing.line(b, frame, round_=pointing.round_mark(question)) for _, b in found]
+        out = await self.tool_draw(marks)
+        print(f"Live: marked {len(marks)}: {'ok' if out.get('ok') else out.get('error') or out.get('done')}", file=sys.stderr, flush=True)
+        if not out.get("ok"):
+            return "I found it, but I couldn't mark it on the screen."
+        if len(found) > 1:
+            return f"It's in {len(found)} places. I've marked them."
+        return f"Here: {found[0][0]}." if found[0][0] else "Here it is."
+
+    async def _look_for(self, provider, question: str, frame: Frame, controls) -> list:
+        """(what is there, its box) for each place on the screen that `question` means."""
+        texts = [
+            str(c[k])
+            for c in controls or []
+            if 0 <= c.get("y", 0) < frame.height
+            for k in ("label", "title", "value", "desc")
+            if isinstance(c.get(k), str)
+        ]
+        hints = await asyncio.to_thread(pointing.sounding_like, question, texts)
+        look = pointing.Look(provider, frame)
+        found = await look.find(question, hints)
+        if getattr(getattr(self.s, "cfg", None), "live_debug", False):
+            print(f"Live debug look: hints={hints} replies={[r[:300] for r in look.replies]} found={found}", file=sys.stderr, flush=True)
+        return found
+
+    async def _ask_windows(self) -> None:
+        try:
+            await self.resolver.ax_query()  # refreshes the session's window rectangles
+        except Exception:
+            pass
+
+    async def _not_yet(self, line: str) -> str | None:
+        """Full duplex: why `line` must not run now, or None. The model acts
+        while the user still talks and on a picture that can be old, so:
+        nothing runs while the backend has fallen behind, and anything that
+        is not plainly harmless waits for the end of the sentence."""
+        if not self.duplex:
+            return None
+        b = self.backend
+        if getattr(b, "behind", False) is True:
+            await self._until(lambda: getattr(b, "behind", False) is not True, CATCH_UP_S)
+            return CATCHING_UP  # also when it has caught up: what it asked for was decided on an old picture
+        if getattr(b, "user_speaking", False) is True and _line_verb(line) not in HARMLESS_VERBS:
+            await self._until(lambda: getattr(b, "user_speaking", False) is not True, SENTENCE_S)
+            if getattr(b, "user_speaking", False) is True:
+                return STILL_TALKING
+        return None
+
+    @staticmethod
+    async def _until(true, timeout: float) -> None:
+        end = time.monotonic() + timeout
+        while not true() and time.monotonic() < end:
+            await asyncio.sleep(0.05)
+
     async def _screen(self, after_action: bool = False) -> Frame | None:
         """The newest frame, never one the client holds back. After an action:
         a frame taken after it, and a moment for the screen to stop changing,
@@ -1361,6 +1647,8 @@ class LiveAgent:
     async def _frames(self) -> None:
         """Change-gated frames at <= the backend's fps (paced by activity);
         crops of small changes for backends that bill each image separately."""
+        if getattr(self.backend, "makes_own_frames", False) is True:
+            return  # one picture every second, changed or not (live/duplex.py)
         ring = self.s.ring
         last_seq, last_sent, prev = 0, -1e9, None
         while True:
@@ -1422,6 +1710,8 @@ class LiveAgent:
                 self.metrics.errors.append(f"{type(exc).__name__}: {exc}"[:200])
             if ev.kind == "closed":
                 if self.s.live is self:
+                    if getattr(self.backend, "lost", False) is True and await self.s.live_fall_back(self):
+                        return
                     await self.s.live_stop(disconnected=True)
                 return
 
@@ -1466,9 +1756,16 @@ class LiveAgent:
         elif ev.kind == "transcript_in":
             self.user_text = (self.user_text + ev.text) if not ev.final else ev.text
             self.trace.append({"t": round(s.clock.now(), 3), "user": self.user_text[-200:]})
-            await s.emit("live.transcript", role="user", text=self.user_text[-400:], final=ev.final)
+            if self.duplex and not getattr(getattr(s, "cfg", None), "live_captions_you", True):
+                # The model hears the sound itself. These words are only for
+                # Handsfree, and are often wrong: not shown.
+                s.user_spoke = True
+            else:
+                await s.emit("live.transcript", role="user", text=self.user_text[-400:], final=ev.final)
             if self.harness is not None and not self.turn_based:
                 self._words(ev)
+            if ev.final and self.duplex and ev.text.strip():
+                self._said.append((time.monotonic(), ev.text.strip()))
             if ev.final:
                 topic = new_topic(ev.text)
                 if topic is None or topic:
@@ -1480,7 +1777,7 @@ class LiveAgent:
                 await self._switch(live_switch(ev.text))
             if ev.final and await self._watching_heard(ev.text):
                 return
-            if ev.final and (self.duplex or self.turn_based) and is_stop(ev.text):
+            if ev.final and (is_stop(ev.text) and (self.duplex or self.turn_based) or self.duplex and calls_off(ev.text)):
                 await self._spoken_stop()
         elif ev.kind == "transcript_out":
             if self.heard_stop:
@@ -1524,6 +1821,13 @@ class LiveAgent:
                     self._kept("said", self.agent_text)
                 self.trace.append({"t": round(s.clock.now(), 3), "agent": self.agent_text[-200:]})
                 full = self.agent_text.strip()
+                if self.duplex:
+                    if await self._meant_card(full):
+                        full = ON_SCREEN
+                    elif full not in (ON_SCREEN, CANNOT_READ) and not (self._read and self._read[-1][2] == full):
+                        since = self._told[-1][0] if self._told else 0.0
+                        asked = " ".join(words for at, words in self._said if at > since)
+                        self._told.append((time.monotonic(), asked, full))
                 if self._cards(full):
                     # More than a screen of bubble: the answer card scrolls
                     # and can be copied. The bubble still shows the reply.
@@ -1572,9 +1876,12 @@ class LiveAgent:
         voice, and refuse its tool calls until the user speaks again."""
         s = self.s
         self.heard_stop = True
+        s.stopped_by = "your spoken stop"
         self.playing_until = NOT_PLAYING
         self.agent_text = ""
         self.trace.append({"t": round(s.clock.now(), 3), "spoken_stop": True})
+        if callable(quiet := getattr(self.backend, "quiet", None)):
+            await quiet()  # the model's own reply ends too
         await s.emit("live.activity", who="agent", active=False, interrupted=True)
         await s.stop()
 
@@ -1603,7 +1910,7 @@ class LiveAgent:
                 # start of the text for brain.log when nothing can.
                 args = salvage_args(raw) or args
             if ev.name == "act":
-                args = normalize_act_args(args)
+                args = normalize_act_args(args, texts=self.looser)
             if "_raw" in args or (ev.name == "act" and not args.get("lines")):
                 shown = " ".join(str(raw if raw is not None else ev.args).split())[:240]
                 print(f"Live tool {ev.name}: unreadable arguments: {shown}", file=sys.stderr, flush=True)
@@ -1680,7 +1987,7 @@ class LiveAgent:
         return key
 
     async def tool_find(self, target: str = "") -> dict:
-        f = await self.resolver.find(target, wait_s=0.6)
+        f = await self._find_exactly(target) if self._eyes is not None else await self.resolver.find(target, wait_s=0.6)
         if f is None:
             return {"ok": True, "found": False, "target": target}
         await self.s.emit(
@@ -1691,6 +1998,40 @@ class LiveAgent:
             ttl_ms=900,
         )
         return {"ok": True, "found": True, "ref": self._ref(f), "label": f.label, "via": f.via}
+
+    async def _find_exactly(self, target: str) -> Found | None:
+        """`find` for a full-duplex model, with the planner's model to look:
+        the very control of that name, or the words themselves. The click
+        model gives a point for anything, also for "Liangxi", which was not on
+        the page, and the model then drew a circle there."""
+        view = await self._view()
+        if view.frame is None:
+            return None
+        try:
+            controls = await self.resolver.ax_query() if self.resolver.ax_query is not None else None
+        except Exception:
+            controls = None
+        if (m := match_ax(target, controls or [], strict=True)) is not None and m[0].get("role") != "AXStaticText":
+            c = m[0]  # a button, a field: as before
+            return Found(int(c["x"] + c["w"] / 2), int(c["y"] + c["h"] / 2), describe(c), "ax", 0.0, m[1], c.get("role", ""), c)
+        names = lambda c: [str(c[k]) for k in ("label", "title", "value", "desc") if c.get(k)]  # noqa: E731
+        box, label = pointing.named_exactly(target, controls or [], names), target
+        if box is None:
+            if (resolve := getattr(self._eyes, "resolve_model", None)) is not None:
+                await resolve()
+            said = " ".join(self._words_of_late()[-1:])
+            question = f"{said} (They may mean: {target})" if said else target
+            try:
+                found = await self._look_for(self._eyes, question, view.frame, controls)
+            except Exception as exc:
+                print(f"Live: could not look for it ({type(exc).__name__})", file=sys.stderr, flush=True)
+                return None
+            if not found:
+                return None
+            label, box = found[0]
+        x, y, w, h = box
+        rect = {"x": x, "y": y, "w": w, "h": h, "label": label}
+        return Found(x + w // 2, y + h // 2, label, "look", 0.0, 1.0, "", rect)
 
     async def _resolve_line(self, line: str) -> tuple[str | None, str | None]:
         """Replace @"target" / @tN with coordinates. Returns (line, error)."""
@@ -1797,7 +2138,7 @@ class LiveAgent:
             cands = await query() if query is not None else None
         except Exception:
             cands = None
-        if cands and match_ax(desc, cands):
+        if cands and match_ax(desc, cands, strict=self.duplex):
             return None
         where = f" in {self._front_app()}'s window" if self._front_app() else " in the window in front"
         return (
@@ -1928,12 +2269,14 @@ class LiveAgent:
         self.s.live_elements = []  # only what this call's lines resolve to
         if self.lenient:
             frame = self.s.ring.newest()
-            lines = repair_lines(lines, width=frame.width if frame else None, height=frame.height if frame else None)
+            lines = repair_lines(lines, width=frame.width if frame else None, height=frame.height if frame else None, apart=self.looser)
         # Refuse an oversized batch before taking the turn or sending a line.
         # Running only its first lines and reporting success would make the
         # model retry the whole batch and repeat the part that already ran.
         if len(lines) > ACT_LINE_LIMIT:
             return {"ok": False, "done": [], "error": f"act accepts at most {ACT_LINE_LIMIT} lines. No lines ran."}
+        if self.duplex:
+            lines = await self._open_what_was_said(list(lines))
         lines = _spotlight_paced(list(lines))
         batch = tuple(lines)  # the checked batch, unchanged across awaits
         done: list[str] = []
@@ -1960,6 +2303,8 @@ class LiveAgent:
                         # model is shown what the clipboard holds first.
                         out = {"ok": True, "done": done, "left": list(batch[i:]), "note": CHECK_COPY}
                         return await self._with_clipboard(out)
+                    if (why := await self._not_yet(line)) is not None:
+                        return {"ok": False, "done": done, "left": list(batch[i:]), "error": why}
                     looks = _line_verb(line) in REF_VERBS and REF.search(line) is not None
                     if looks and opened:
                         # An app or page was opened earlier in this call: what
@@ -2073,7 +2418,11 @@ class LiveAgent:
             lines = [l for l in lines.splitlines() if l.strip()]
         if not lines:
             return {"ok": False, "error": "no lines"}
+        if self.lenient and self.looser:
+            lines = draw_lines(lines)
         frame = self.s.ring.newest()
+        if self._eyes is not None and frame is not None:
+            lines = [self._around(line, frame) for line in lines]
         ready: list[str] = []
         for line in lines[:12]:
             line = line.strip()
@@ -2099,6 +2448,28 @@ class LiveAgent:
                 self.denials += 1
         failed = any(o.startswith("busy") or "denied" in o or "error" in o or "not drawn" in o for o in out)
         return {"ok": not failed, "done": out}
+
+    def _around(self, line: str, frame: Frame) -> str:
+        """`circle @t2 30` as a mark around all of what t2 is, and not a small
+        circle on the middle of it."""
+        m = _RING.match(line.strip())
+        f = self.refs.get(m.group(2)) if m else None
+        rect = getattr(f, "element", None) if f is not None else None
+        if not isinstance(rect, dict) or not all(isinstance(rect.get(k), (int, float)) for k in ("x", "y", "w", "h")):
+            return line
+        if rect["w"] <= 0 or rect["h"] <= 0 or rect["w"] * rect["h"] > 0.25 * frame.width * frame.height:
+            return line
+        box = (int(rect["x"]), int(rect["y"]), int(rect["w"]), int(rect["h"]))
+        return pointing.line(box, frame, round_=m.group(1).lower() == "circle") + (f" {m.group(3)}" if m.group(3) else "")
+
+    async def _meant_card(self, text: str) -> bool:
+        """The model wrote "On screen: ..." where that is only read out: shown."""
+        if not self.duplex or not (shown := reading.meant_for_screen(text)):
+            return False
+        at, letters = self._carded
+        if time.monotonic() - at < SAME_CARD_S and letters == _letters(shown):
+            return True  # said and written in one reply
+        return await self._show_card(shown) == ON_SCREEN
 
     def _cards(self, text: str) -> bool:
         """Does `text` also go on the answer card: more than the bubble can
@@ -2143,6 +2514,8 @@ class LiveAgent:
 
     async def tool_say(self, text: str = "") -> dict:
         text = str(text or "").strip()
+        if await self._meant_card(text):
+            return {"ok": True, "note": "It is on the screen now."}
         if self._cards(text):
             self._card(text)
         # All of it (it was cut at 300 characters): the bubble grows to fit.
@@ -2208,25 +2581,49 @@ class LiveAgent:
 
     async def tool_task(self, op: str = "status", text: str = "") -> dict:
         s = self.s
+        if op == "add" and self.duplex and self.delegates and not _FOR_LATER.search(f"{text} {' '.join(self._words_of_late())}"):
+            # "Noted for later", for a job the user asked for now: nothing worked on it.
+            op = "delegate"
         if op == "delegate" and not self.delegates:
             return {"ok": False, "error": "there is no planner to hand this to: do the steps yourself with act"}
         if op == "delegate":
             if not text.strip():
                 return {"ok": False, "error": "delegate needs text"}
+            if getattr(self, "duplex", False) is True:
+                if calls_off(text) or self._words_of_late()[-1:] and calls_off(self._words_of_late()[-1]):
+                    return {"ok": False, "error": "the user called it off: start nothing until they ask for something"}
+                text = await self._in_their_words(text)
+                await self._drop_for(text)
+                if (joined := self._add_to_job(text)) is not None:
+                    return joined
+                text, left = self._go_on_with(text), self._left
+                self._left = None
             try:
                 # The live model wrote this text: never a user task for memory.
-                t = await s.start(text, user=False, provider=self._long_jobs())
+                more = {"hint": await self._planner_told(text)} if getattr(self, "duplex", False) is True else {}
+                if getattr(self, "duplex", False) is True:
+                    s.going_on = left
+                t = await s.start(text, user=False, provider=self._long_jobs(), **more)
             except ValueError as exc:
+                s.going_on = None
                 return {"ok": False, "error": str(exc)}
             self.own_tasks.add(t["task_id"])
             watcher = asyncio.create_task(self._watch_delegate(t["task_id"]))
             self.tasks.add(watcher)
             watcher.add_done_callback(self.tasks.discard)
+            if getattr(self, "duplex", False) is True:
+                self.watchers.add(watcher)
+                watcher.add_done_callback(self.watchers.discard)
+            working = getattr(getattr(self, "backend", None), "working", None)
+            if callable(working):
+                working(text)
+                self._handed = (t["task_id"], text)
+                self._said.clear()  # the next job is told in its own words
             return {
                 "ok": True,
                 "task_id": t["task_id"],
                 "state": t["state"],
-                "note": "the planner is working; you will get a note when it ends",
+                "note": PLANNER_BEGAN if callable(working) else "the planner is working; you will get a note when it ends",
             }
         if op == "add":
             if not text.strip():
@@ -2238,12 +2635,195 @@ class LiveAgent:
             await s.publish_tasks()
             return {"ok": True, "task_id": t.id, "note": "noted for later; nothing is working on it"}
         if op == "stop":
+            s.stopped_by = "the Live model"
             await s.stop()
             return {"ok": True}
         return {"ok": True, "tasks": [s.describe(t) for t in s.tasks.recent(8)]}
 
+    async def _in_their_words(self, text: str) -> str:
+        """A full-duplex model writes the job down while the user may still be
+        talking, and names come out as it heard them: the planner gets the
+        whole sentence, and the transcript made here beside the model's words."""
+        heard = getattr(self.backend, "heard", None)
+        if not callable(heard):
+            return text
+        await self._until(lambda: getattr(self.backend, "user_speaking", False) is not True, SENTENCE_S)
+        await heard()
+        # All of it since the last call that worked: a long request comes in
+        # pieces, and the app was named in an earlier one.
+        words = self._words_of_late()
+        text = await self._their_app(text, words)
+        said = " ".join((" ".join(words) or self.user_text).split())[-1500:]
+        if not said or said.lower().strip(" .") == text.lower().strip(" ."):
+            return text
+        return f'{text}\n(What the user said, from speech recognition, where names may be wrong: "{said}")'
+
+    async def _report_job(self, task_id: int, job) -> None:
+        """A full-duplex model may not be able to take a note when the job ends
+        (vLLM-Omni), and told only that a job had begun, MiniCPM-o announced a
+        result of its own a few seconds later (30 December 2026). So Handsfree
+        says what came of it, in the planner's words, and the model is told."""
+        s, backend = self.s, self.backend
+        reads = getattr(backend, "only_writes", False) is True  # the app reads `say` out
+        if job is not None:
+            await asyncio.wait({job}, timeout=NOT_BEGUN_S)
+            if not job.done() and not getattr(s.planning, "_began", False):
+                print(f"task {task_id}: the planner has done nothing in {NOT_BEGUN_S:.0f} s", file=sys.stderr, flush=True)
+                await s.emit("say", text="The planner hasn't done anything on the screen yet. It is still trying.")
+            await asyncio.gather(job, return_exceptions=True)
+        how, text, said = s.ended.pop(task_id, ("stopped", "", []))
+        if task_id in self._given_up:
+            self._given_up.discard(task_id)
+            return  # another took its place, and that one is what the user waits for
+        backend.working("")
+        text = " ".join(text.split())[:1200]
+        if self._handed is not None and self._handed[0] == task_id and how not in ("done", "asked"):
+            steps, notes = getattr(s, "steps_done", {}).pop(task_id, []), s.tasks.notes(task_id)
+            left = getattr(s, "left_off", {}).pop(task_id, None)
+            self._broken_off = (time.monotonic(), self._handed[1].split("\n(This job was broken off")[0], steps, notes[-5:], left)
+        if how == "stopped":
+            by = getattr(s, "stopped_by", "") or "the user"
+            told = (
+                f"Delegated task #{task_id} was stopped by {by}. It has no result. Do not start it again unless asked, and do "
+                "not go on with it yourself. If the user says to carry on, call task with op \"delegate\" and the text "
+                '"carry on".'
+            )
+            if by == "the mouse or keyboard":
+                await s.emit("say", text="I stopped, because you used the mouse or keyboard. Say carry on to go on from here.")
+        elif how == "asked":  # its question was said as it was written
+            told = (
+                f"The planner stopped delegated task #{task_id} to ask the user: {text} When they answer, delegate the "
+                "whole job again with the answer in it."
+            )
+        elif how == "done":
+            told = f"The planner finished delegated task #{task_id}. All it reported: {text or 'nothing'}"
+            if before := getattr(s, "found", {}).pop(task_id, ""):
+                told += f" Before that: {before[:1500]}"
+            if text not in said:
+                await s.emit("say", text=f"The planner is done. {text}"[:1500].strip())
+        else:
+            text = text.rstrip(".") if how in ("max_turns", "stuck", "timeout") else text
+            told = f"The planner did not finish delegated task #{task_id}, and there is no result: {text}"
+            again = ". Say carry on, and I go on from here." if how in ("max_turns", "stuck", "timeout") else ""
+            told += ' If the user says to carry on, call task with op "delegate" and the text "carry on".' if again else ""
+            await s.emit("say", text=f"The planner did not finish. {text}"[:1400].strip() + again)
+        if reads and how != "stopped":
+            told += " Handsfree has read this to the user already: do not repeat it unless asked."
+        await backend.news(f"[Handsfree note] {told}")
+
+    def _words_of_late(self) -> list[str]:
+        now = time.monotonic()
+        return [text for at, text in self._said if now - at < WORDS_KEPT_S]
+
+    async def _their_app(self, text: str, said: list[str]) -> str:
+        """The job with the app the user named, where the model wrote another."""
+        installed = await asyncio.to_thread(self._apps)
+        if not installed:
+            return text
+        text, old, new = said_app.put_right(text, said, installed)
+        if not new and self._app_fix is not None and time.monotonic() - self._app_fix[0] < APP_FIX_S:
+            # Put right a moment ago, and written wrong again: still wrong,
+            # unless the user has named that app themselves since.
+            _, was, now = self._app_fix
+            named = {m.app.name for t in said for m in said_app.mentions(t, installed) if m.meant}
+            theirs = {m.app.name for m in said_app.mentions(text, installed)}
+            if was not in named and was in theirs and now not in theirs:
+                text, old, new = said_app.replace(text, was, now, installed), was, now
+        if old and new:
+            await self._app_put_right(old, new)
+        return said_app.spelled(text, installed)
+
+    async def _planner_told(self, text: str) -> str:
+        """What goes with a job: how to report, and which app the names in it are."""
+        installed = await asyncio.to_thread(self._apps)
+        named = dict.fromkeys(m.app.open_name for m in said_app.mentions(text, installed) if m.meant and m.app.reachable)
+        apps_told = "".join(f' "{n}" is an app on this Mac, not a website: start with open "{n}".' for n in named)
+        return PLANNER_REPORTS + apps_told + (DRAWING if _DRAWS.search(text) else "") + _new_pages(text)
+
+    async def _app_put_right(self, old: str, new: str) -> None:
+        self._app_fix = (time.monotonic(), old, new)
+        print(f"Live: the model wrote {old}, the user said {new}: {new} it is", file=sys.stderr, flush=True)
+        await self.s.emit("say", text=f"Using {new}, not {old}.")
+        note = getattr(self.backend, "note", None)
+        if callable(note):
+            note(f"You wrote {old}. The user said {new}, so {new} is used. Say {new} from now on.")
+
+    async def _open_what_was_said(self, lines: list[str]) -> list[str]:
+        """`open "ChatGPT"` when the user said "open Grok Bot": what they said.
+        Their words are written down a moment after the model hears them."""
+        opens = [i for i, line in enumerate(lines) if _OPENS_APP.match(line.strip())]
+        heard = getattr(self.backend, "heard", None)
+        if not opens or not callable(heard):
+            return lines
+        installed = await asyncio.to_thread(self._apps)
+        if not installed:
+            return lines
+        await self._until(lambda: getattr(self.backend, "user_speaking", False) is not True, HEAR_NAME_S)
+        try:
+            async with asyncio.timeout(HEAR_NAME_S):
+                await heard()
+        except TimeoutError:
+            pass
+        said = self._words_of_late()[-1:]
+        if len(opens) == 1:
+            i = opens[0]
+            name = _OPENS_APP.match(lines[i].strip()).group(1)
+            right = said_app.open_right(name, said, installed)
+            if right != name:
+                lines[i] = f"open {quote(right)}"
+                await self._app_put_right(name, right)
+        return lines
+
+    def _add_to_job(self, text: str) -> dict | None:
+        """The planner is at it already: what the user said since goes to it,
+        instead of "busy". They pause in a long request, and the model hands
+        over the first half."""
+        s = self.s
+        if self._handed is None or getattr(s, "current", None) != self._handed[0]:
+            return None
+        running = getattr(s, "planning", None)
+        words = " ".join(self._words_of_late())
+        if running is None or (words and not running.steer(words)):
+            return None
+        self._said.clear()
+        return {"ok": True, "task_id": self._handed[0], "state": "active", "note": "Added to that job. " + PLANNER_BEGAN}
+
+    def _go_on_with(self, text: str) -> str:
+        """"Carry on", after a job was stopped: the same job, from where it was."""
+        if self._broken_off is None or time.monotonic() - self._broken_off[0] > GO_ON_S:
+            return text
+        asked = (*self._words_of_late()[-1:], text.split("\n(What the user said")[0])
+        if not any(_GO_ON.search(t) and len(t.split()) <= 12 for t in asked):  # not "what will continue in Cuba"
+            return text
+        _, job, steps, notes, self._left = self._broken_off
+        self._broken_off = None
+        done = "; ".join(steps) or "nothing"
+        kept = " | ".join(notes) or "none"
+        return (
+            f"{job}\n(This job was broken off and goes on now. Done so far: {done}. Notes: {kept}. Look at the screen, and "
+            "go on from there: do not begin again, and do not send a message twice.)"
+        )
+
+    async def _drop_for(self, text: str) -> None:
+        """"No, in Grok Bot", said while the planner works in ChatGPT: the job
+        it has gives way to the new one. A second job that changes nothing
+        about the app is still refused as busy."""
+        s = self.s
+        if self._handed is None or getattr(s, "current", None) != self._handed[0]:
+            return
+        installed = await asyncio.to_thread(self._apps)
+        uses = lambda t: {m.app.name for m in said_app.mentions(t.split("\n(What the user said")[0], installed) if m.meant}  # noqa: E731
+        now, then = uses(text), uses(self._handed[1])
+        if now and now != then:
+            print(f"task {self._handed[0]}: given up for the same job in another app", file=sys.stderr, flush=True)
+            self._given_up.add(self._handed[0])
+            await s.stop(notify=False)
+
     async def _watch_delegate(self, task_id: int) -> None:
         job = self.s.job
+        if callable(getattr(self.backend, "news", None)):
+            await self._report_job(task_id, job)
+            return
         if job is not None:
             await asyncio.gather(job, return_exceptions=True)
         d = self.s.describe(self.s.tasks.get(task_id))
@@ -2268,6 +2848,8 @@ class LiveAgent:
         own = {
             k: getattr(self.backend, k) for k in ("quick_turns", "model_calls", "ignored") if hasattr(self.backend, k)
         }  # turn-based backends: requests run with no model call, and the model calls made
+        if callable(report := getattr(self.backend, "report", None)):
+            own["duplex"] = report()
         return {
             **own,
             "provider": self.backend.name,

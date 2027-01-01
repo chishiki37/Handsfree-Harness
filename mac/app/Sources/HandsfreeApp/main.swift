@@ -28,6 +28,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var liveHotkey: Hotkey?
     var muteHotkey: Hotkey?
     var speakHotkey: Hotkey?
+    var hushHotkey: Hotkey?
     var freshHotkey: Hotkey?
     var partHotkey: Hotkey?
     var approveHotkey: Hotkey?
@@ -110,7 +111,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         state.overlay.show()
         state.reopenBox()
-        indicatorObserver = state.$status.combineLatest(state.$live, state.$captureMode, state.$privateApp)
+        indicatorObserver = state.$status.combineLatest(state.$live, state.$captureMode, state.$privateApps)
             .combineLatest(state.$label, state.$listening)
             .sink { [weak self] _ in
                 // Published emits before the properties are set.
@@ -292,6 +293,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         liveHotkey = nil
         muteHotkey = nil
         speakHotkey = nil
+        hushHotkey = nil
         freshHotkey = nil
         partHotkey = nil
         approveHotkey = nil
@@ -335,8 +337,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                            down: { [weak self] in self?.state.toggleSpeech() }, up: {})
             if k.registered { speakHotkey = k } else { taken.append(speak.display) }
         }
+        if let hush = state.companion.hush {
+            let q = Hotkey(id: 10, keyCode: UInt32(hush.keyCode), modifiers: hush.carbonModifiers,
+                           down: { [weak self] in self?.state.stopReadout() }, up: {})
+            if q.registered { hushHotkey = q } else { taken.append(hush.display) }
+        }
         let keys = state.companion
-        let mine: [Shortcut?] = [keys.talk, keys.stop, keys.open, keys.live, keys.mute, keys.fresh, keys.part, keys.speak, keys.approve]
+        let mine: [Shortcut?] = [keys.talk, keys.stop, keys.open, keys.live, keys.mute, keys.fresh, keys.part, keys.speak, keys.hush, keys.approve]
         // Without the bare ones: a Return is also the user's own.
         UserInputTap.ownShortcuts = Set(mine.compactMap { $0 }.filter { !$0.modifiers.isEmpty })
         UserInputTap.approveShortcut = nil

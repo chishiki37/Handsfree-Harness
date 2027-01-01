@@ -55,8 +55,21 @@ public struct ExecOutcome: Sendable {
 /// Every posted event carries `Handsfree.eventTag`.
 public final class Executor {
     public var mode: InputMode
-    /// App name or bundle id to aim background input at; nil = the app under the point.
-    public var targetApp: String?
+    /// The apps input is limited to, by name or bundle id. Empty means any app
+    /// only while `sharedOnly` is off.
+    public var targetApps: [String] = []
+    /// Private mode: only the shared apps, even when there are none. The
+    /// session sets it from the capture mode, never from the list.
+    public var sharedOnly = false
+    /// Input is aimed at the target apps, never at "any app".
+    var limited: Bool { sharedOnly || !targetApps.isEmpty }
+    /// Clicks and keys that would land anywhere else are refused.
+    var confined: Bool { sharedOnly || (!targetApps.isEmpty && restrictClicksToTarget) }
+    /// The first of `targetApps`.
+    public var targetApp: String? {
+        get { targetApps.first }
+        set { targetApps = newValue.map { [$0] } ?? [] }
+    }
     public let poster: EventPoster
     public let clock: SessionClock
     public private(set) var held = HeldState()
@@ -85,12 +98,13 @@ public final class Executor {
     /// click now, front to back, marked when the target owns it; nil when the
     /// target is not running. Replaceable in tests.
     public lazy var windowStack: () -> [StackedWindow]? = { [unowned self] in
-        guard let name = self.targetApp, let pid = Apps.find(name)?.processIdentifier else { return nil }
+        let pids = Set(self.sharedPIDs())
+        guard !pids.isEmpty else { return nil }
         guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
             return []
         }
         let own = OwnWindows.snapshot()
-        return Self.clickStack(info, target: pid, own: self.ownPID, ownClickThrough: own.clickThrough, ownTakingClicks: own.takingClicks)
+        return Self.clickStack(info, targets: pids, own: self.ownPID, ownClickThrough: own.clickThrough, ownTakingClicks: own.takingClicks)
     }
 
     /// The windows a HID click can land on, front to back, from
@@ -103,6 +117,11 @@ public final class Executor {
     /// global points) go on top as blocking.
     static func clickStack(_ info: [[String: Any]], target pid: pid_t, own: pid_t,
                            ownClickThrough: Set<Int>, ownTakingClicks: [CGRect]) -> [StackedWindow] {
+        clickStack(info, targets: [pid], own: own, ownClickThrough: ownClickThrough, ownTakingClicks: ownTakingClicks)
+    }
+
+    static func clickStack(_ info: [[String: Any]], targets pids: Set<pid_t>, own: pid_t,
+                           ownClickThrough: Set<Int>, ownTakingClicks: [CGRect]) -> [StackedWindow] {
         var out = ownTakingClicks.map {
             StackedWindow(x: Double($0.minX), y: Double($0.minY), w: Double($0.width), h: Double($0.height), isTarget: false, owner: "Handsfree")
         }
@@ -112,7 +131,8 @@ public final class Executor {
             let owner = (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value
             if owner == own, let n = (w[kCGWindowNumber as String] as? NSNumber)?.intValue, ownClickThrough.contains(n) { continue }
             out.append(StackedWindow(x: Double(b["X"] ?? 0), y: Double(b["Y"] ?? 0), w: Double(b["Width"] ?? 0), h: Double(b["Height"] ?? 0),
-                                     isTarget: owner == pid && owner != own, owner: w[kCGWindowOwnerName as String] as? String))
+                                     isTarget: owner.map { pids.contains($0) && $0 != own } ?? false,
+                                     owner: w[kCGWindowOwnerName as String] as? String, pid: owner))
         }
         return out
     }
@@ -138,19 +158,91 @@ public final class Executor {
 
     /// The frontmost app's pid: where drive-mode key events land.
     public var frontmostPID: () -> pid_t? = { Apps.frontmost?.processIdentifier }
-    /// Private mode: the process instance capture is bound to (the app the
-    /// user shares). The session sets it; nil falls back to the target app
-    /// by name, taken once per command.
-    public var boundTarget: () -> ProcessIdentity? = { nil }
+    /// Private mode: the process instances capture is bound to (the apps the
+    /// user shares). The session sets it. Empty: nothing is verified, so
+    /// nothing is sent. nil: no Private mode, the target apps go by name,
+    /// taken once per command.
+    public var boundTargets: () -> [ProcessIdentity]? = { nil }
+    /// The same with one app.
+    public var boundTarget: () -> ProcessIdentity? {
+        get { { [unowned self] in self.boundTargets()?.first } }
+        set {
+            let one = newValue
+            boundTargets = { one().map { [$0] } }
+        }
+    }
     /// The process instance is still the one running under its pid.
     public var targetAlive: (ProcessIdentity) -> Bool = { ProcessIdentity.stillBound($0, current: ProcessIdentity.of($0.pid)) }
 
-    func keyTarget() -> ProcessIdentity? {
-        if let bound = boundTarget() { return bound }
-        return targetApp.flatMap { Apps.find($0)?.processIdentifier }.flatMap { ProcessIdentity.of($0) }
+    /// The processes input may reach, each still the instance it was when shared.
+    func sharedPIDs() -> [pid_t] {
+        if let bound = boundTargets() { return bound.filter { targetAlive($0) }.map(\.pid) }
+        if sharedOnly { return [] }  // Private mode, and nothing said which processes: none
+        var out: [pid_t] = []
+        for name in targetApps {
+            if let pid = Apps.find(name)?.processIdentifier, !out.contains(pid) { out.append(pid) }
+        }
+        return out
     }
 
+    /// Several shared apps: the element's app while an element line runs, and
+    /// what the last click (its process) or `open` (its bundle) brings forward.
+    private var elementPID: pid_t?
+    private var comingPID: pid_t?
+    private var comingPath: String?
+    /// How long keys wait for an app `open` just launched to be verified by
+    /// the capture. Replaceable in tests.
+    public var bindWait: TimeInterval = 2.5
+
+    /// The app the next keys are for. With several shared apps: the one just
+    /// clicked or opened, else the one in front. nil: it is not a shared one,
+    /// or not verified, so no key is sent.
+    func keyTarget() -> ProcessIdentity? {
+        func verified() -> [ProcessIdentity] { boundTargets() ?? sharedPIDs().compactMap { ProcessIdentity.of($0) } }
+        guard targetApps.count > 1 else { return verified().first }
+        var coming = elementPID ?? comingPID
+        let path = coming == nil ? comingPath : nil
+        comingPID = nil
+        comingPath = nil
+        guard coming != nil || path != nil else {
+            let front = frontmostPID()
+            return verified().first { $0.pid == front }
+        }
+        let deadline = Date().addingTimeInterval(path == nil ? 0 : bindWait)
+        while true {
+            if coming == nil, let path { coming = runningPID(path) }
+            if let coming, let hit = verified().first(where: { $0.pid == coming }) { return hit }
+            if revoked || !(Date() < deadline) { return nil }
+            usleep(50_000)
+        }
+    }
+
+    /// The windows a click may land on now (see `windowStack`).
+    func clickableStack() -> [StackedWindow]? {
+        guard let stack = windowStack() else { return nil }
+        return elementPID.map { SharedApps.narrowed(stack, to: $0) } ?? stack
+    }
+
+    private let revokeLock = NSLock()
+    private var _revoked = false
+    var revoked: Bool {
+        revokeLock.lock()
+        defer { revokeLock.unlock() }
+        return _revoked
+    }
+    /// The session is over (another choice of apps, the app quits): the
+    /// command still running posts nothing more, and no other one starts.
+    /// Held keys and buttons are still let go.
+    public func revoke() {
+        revokeLock.lock()
+        _revoked = true
+        revokeLock.unlock()
+    }
+    static let accessEnded = "access_ended: the user changed what is shared; nothing more was sent"
+
     struct TargetLeftFront: Error {}
+    /// Another app's window came under the pointer after the first check.
+    struct TargetCovered: Error {}
     /// Keys refused before they are posted; `message` is the outcome's error.
     struct RefusedKeys: Error { let message: String }
     static let sessionChordRefused = "bad_command: system chord (lock, log out or Force Quit) is never sent"
@@ -190,7 +282,7 @@ public final class Executor {
     }
     static func isSessionChord(_ keys: [String]) -> Bool { sessionChords.contains(chordKeys(keys)) }
     /// Keys go only to the shared app: Private Drive and Background.
-    var keysStayInApp: Bool { mode == .background || (mode == .drive && targetApp != nil && restrictClicksToTarget) }
+    var keysStayInApp: Bool { mode == .background || (mode == .drive && confined) }
     /// cmd or control is down, so typed text would run shortcuts.
     var shortcutModifierHeld: Bool { !Self.chordKeys(held.keys).isDisjoint(with: ["cmd", "control"]) }
     static let shortcutFlags = (Keys.modifierFlags["cmd"] ?? 0) | (Keys.modifierFlags["control"] ?? 0)
@@ -209,7 +301,7 @@ public final class Executor {
 
     public init(mode: InputMode, targetApp: String? = nil, poster: EventPoster? = nil, clock: SessionClock = SessionClock()) {
         self.mode = mode
-        self.targetApp = targetApp
+        self.targetApps = targetApp.map { [$0] } ?? []
         // Dry-run and Guide never get a poster that can reach the OS.
         self.poster = poster ?? (mode == .dryRun || mode == .guide ? RecordingPoster() : CGEventPoster())
         self.clock = clock
@@ -228,10 +320,29 @@ public final class Executor {
 
     // MARK: - Target resolution
 
-    public func targetPID(at point: CGPoint?) -> pid_t? {
-        if let name = targetApp {
-            return Apps.find(name)?.processIdentifier
+    /// Several shared apps: the one input at `point` (nil: keys) is for. The
+    /// events go to that process only, never to what lies on top. nil: none
+    /// of them, or it cannot be told.
+    private func sharedPID(at point: CGPoint?) -> pid_t? {
+        let shared = sharedPIDs()
+        if let pid = elementPID { return shared.contains(pid) ? pid : nil }
+        if let p = point {
+            let pid = windowStack().flatMap { SharedApps.owner(atX: Double(p.x), y: Double(p.y), stack: $0) }
+            return pid.flatMap { shared.contains($0) ? $0 : nil }
         }
+        if mode == .drive { return SharedApps.active(shared, wanted: [frontmostPID()]) }
+        if let path = launchingPath {
+            guard let pid = waitRunning(path), shared.contains(pid) else { return nil }
+            launchingPath = nil
+            lastPID = pid
+            return pid
+        }
+        return SharedApps.active(shared, wanted: [lastPID, frontmostPID()])
+    }
+
+    public func targetPID(at point: CGPoint?) -> pid_t? {
+        if targetApps.count > 1 { return sharedPID(at: point) }
+        if limited { return sharedPIDs().first }
         if let p = point, let pid = Apps.pidAt(p, excluding: [ownPID]) { return pid }
         if let path = launchingPath {
             // A Background `open` of an app still launching: its keys wait for
@@ -255,6 +366,7 @@ public final class Executor {
     public func execute(_ cmd: Command, mapping: Mapping?) -> ExecOutcome {
         injected.begin()
         defer { injected.end() }
+        if revoked { return ExecOutcome(ok: false, error: Self.accessEnded, via: "none") }
         let selection = selectedAll
         selectedAll = nil
         // Guide never acts: refused before planning, so nothing is posted or held.
@@ -303,18 +415,30 @@ public final class Executor {
             return ExecOutcome(ok: true, via: cmd.isMutating || cursor != nil ? "dry-run" : "noop", postedAt: clock.now(),
                                planned: planned, cursor: cursor)
         case .drive:
+            var pressGuard: ((OSEvent) -> Bool)?
             // A release without a point (`release_mouse`) always goes through.
-            if targetApp != nil, restrictClicksToTarget, planned.contains(where: { $0.kind == .mouseDown || $0.kind == .scroll || ($0.kind == .mouseUp && $0.x != nil) }) {
+            if confined, planned.contains(where: { $0.kind == .mouseDown || $0.kind == .scroll || ($0.kind == .mouseUp && $0.x != nil) }) {
                 // HID events land on the frontmost window under the point:
                 // refuse any where that is not the target app's.
-                guard let stack = windowStack() else {
+                guard let stack = clickableStack() else {
                     return ExecOutcome(ok: false, error: "no_target_app", via: "none", planned: planned, cursor: cursor)
                 }
-                if let off = CaptureSource.offTarget(planned, stack: stack, pointer: pointerLocation()) {
-                    let msg = Self.offTarget(app: targetApp ?? "the target app", blocker: off.blocker)
+                let pointer = pointerLocation()
+                if let off = CaptureSource.offTarget(planned, stack: stack, pointer: pointer) {
+                    let msg = Self.offTarget(app: targetApps.count > 1 ? "a shared app" : targetApp ?? "the target app", blocker: off.blocker)
                     var out = ExecOutcome(ok: false, error: msg.error, via: "none", planned: planned, cursor: cursor)
                     out.localNote = msg.localNote
                     return out
+                }
+                if targetApps.count > 1, let pid = SharedApps.pressed(planned, stack: stack, pointer: pointer) {
+                    comingPID = pid
+                    comingPath = nil
+                }
+                // Asked again right before each press and scroll, and before
+                // letting go of a drag: a window can come up in between.
+                pressGuard = { [unowned self] e in
+                    guard let now = self.clickableStack() else { return false }
+                    return CaptureSource.offTarget([e], stack: now, pointer: self.pointerLocation()) == nil
                 }
             }
             // Private mode: HID keys go to whatever app is in front, and focus
@@ -328,7 +452,7 @@ public final class Executor {
             // (screenshots) never get them. Clicks stay HID events.
             var keyGuard: (() -> Bool)?
             var keysTo: PostTarget?
-            if targetApp != nil, restrictClicksToTarget {
+            if confined {
                 if planned.contains(where: { $0.kind == .keyDown || $0.kind == .unicode }) {
                     guard let target = keyTarget() else {
                         releaseAll()  // keys an earlier `hold` line left down
@@ -336,9 +460,13 @@ public final class Executor {
                     }
                     // A click just before may still be bringing it forward: wait
                     // for the first key only, never once anything was typed.
-                    guard waitFrontmost(target.pid), targetAlive(target) else {
+                    guard !revoked, waitFrontmost(target.pid), targetAlive(target) else {
                         releaseAll()
                         return ExecOutcome(ok: false, error: Self.keysOffTarget, via: "none", planned: planned, cursor: cursor)
+                    }
+                    if targetApps.count > 1, let was = keyPID, was != target.pid, !held.keys.isEmpty {
+                        releaseAll()  // keys held in one shared app never carry over to another
+                        return ExecOutcome(ok: false, error: Self.targetChanged, via: "none", planned: planned, cursor: cursor)
                     }
                     keyGuard = { [unowned self] in self.frontmostPID() == target.pid && self.targetAlive(target) }
                     keyPID = target.pid
@@ -348,10 +476,13 @@ public final class Executor {
             }
             let t = clock.now()
             do {
-                try postAll(planned, to: .system, keysTo: keysTo, beforeKey: keyGuard)
+                try postAll(planned, to: .system, keysTo: keysTo, beforeKey: keyGuard, beforePress: pressGuard)
             } catch is TargetLeftFront {
                 // Keys stop only on the pid path, so what went out went to the pid.
                 return ExecOutcome(ok: false, error: Self.targetChanged, via: keysTo != nil ? "pid-events" : "hid-events",
+                                   postedAt: t, planned: planned, cursor: cursor)
+            } catch is TargetCovered {
+                return ExecOutcome(ok: false, error: "off_target_window: blocked by another app's window", via: "hid-events",
                                    postedAt: t, planned: planned, cursor: cursor)
             } catch let refused as RefusedKeys {
                 return ExecOutcome(ok: false, error: refused.message, via: "none", planned: planned, cursor: cursor)
@@ -367,14 +498,25 @@ public final class Executor {
         }
     }
 
+    /// The button is let go away from where it went down: a drag's end.
+    func dropsElsewhere(_ e: OSEvent) -> Bool {
+        guard e.kind == .mouseUp, let x = e.x, let y = e.y, let from = pressedAt else { return false }
+        return abs(Double(from.x) - x) > 1 || abs(Double(from.y) - y) > 1
+    }
+
+    /// `beforePress`: checked before each press, scroll and drop; false stops
+    /// the batch with `TargetCovered` (a held button is let go where it went down).
     /// `beforeKey`: checked before each key down and unicode chunk; false
     /// stops the batch (held keys are released) with `TargetLeftFront`.
     /// `keysTo`: where key and unicode events go instead of `target`
     /// (Private Drive: the shared app's pid).
-    func postAll(_ evs: [OSEvent], to target: PostTarget, keysTo: PostTarget? = nil, beforeKey: (() -> Bool)? = nil) throws {
+    func postAll(_ evs: [OSEvent], to target: PostTarget, keysTo: PostTarget? = nil, beforeKey: (() -> Bool)? = nil,
+                 beforePress: ((OSEvent) -> Bool)? = nil) throws {
         do {
             for e in evs {
+                if revoked { throw RefusedKeys(message: Self.accessEnded) }
                 if let beforeKey, e.kind == .keyDown || e.kind == .unicode, !beforeKey() { throw TargetLeftFront() }
+                if let beforePress, e.kind == .mouseDown || e.kind == .scroll || dropsElsewhere(e), !beforePress(e) { throw TargetCovered() }
                 // Lock, log out and Force Quit chords reach loginwindow even when
                 // posted to one process: never, in any acting mode, however the
                 // keys were held. Nor system shortcuts where keys stay in the
@@ -748,13 +890,28 @@ public final class Executor {
     public var targetBrowser: () -> URL? = { nil }
     public var defaultHandler: (URL) -> URL? = { NSWorkspace.shared.urlForApplication(toOpen: $0) }
 
-    /// With a target app, `open` may only bring that app forward.
+    /// With target apps, `open` may only bring one of those forward.
     func isTargetApp(_ path: String) -> Bool {
-        guard let t = targetApp?.lowercased() else { return true }
+        !limited || targetApps.contains { isApp(path, named: $0.lowercased()) }
+    }
+
+    private func isApp(_ path: String, named t: String) -> Bool {
         let url = URL(fileURLWithPath: path).standardizedFileURL
         if let running = Apps.find(t)?.bundleURL?.standardizedFileURL, running == url { return true }
         if url.deletingPathExtension().lastPathComponent.lowercased() == t { return true }
         return Bundle(url: url)?.bundleIdentifier?.lowercased() == t
+    }
+
+    /// Several shared apps: the next keys are for what `open` brings forward.
+    /// They wait for it to be verified, and are refused when it is not.
+    private func opened(_ target: OpenTarget) {
+        guard targetApps.count > 1 else { return }
+        comingPID = nil
+        switch target {
+        case .app(let path): comingPath = path
+        case .link(_, let browser): comingPath = browser?.path
+        case .folder: comingPath = nil
+        }
     }
 
     /// `open "name"`: no input events. Dry-run resolves and reports only.
@@ -769,7 +926,7 @@ public final class Executor {
         do {
             if let url = try OpenTarget.linkURL(name) {
                 var browser: URL?
-                if targetApp != nil {
+                if limited {
                     guard url.scheme?.lowercased() != "mailto", let app = targetBrowser() else {
                         return fail("off_target_app")
                     }
@@ -794,13 +951,14 @@ public final class Executor {
             if !isTargetApp(path) { return fail("off_target_app") }
         case .folder:
             kind = "folder"
-            if targetApp != nil { return fail("off_target_app") }
+            if limited { return fail("off_target_app") }
         }
         if mode == .dryRun {
             return ExecOutcome(ok: true, via: "dry-run", postedAt: clock.now(), observed: ["open": kind])
         }
         let t = clock.now()
         if let err = performOpen(target, mode == .drive) { return fail(err) }
+        if mode == .drive { opened(target) }
         // Background opens without bringing the app forward, so nothing says
         // where the next keys go: a `press cmd+l` straight after `open
         // "Safari"` came back as no_target_app, or went to the app used before.
@@ -901,14 +1059,19 @@ public final class Executor {
                                axOnly: Bool = false) -> ExecOutcome {
         injected.begin()
         defer { injected.end() }
+        if revoked { return ExecOutcome(ok: false, error: Self.accessEnded, via: "none") }
         let selection = selectedAll
         selectedAll = nil
         func fail(_ why: String, _ detail: String? = nil) -> ExecOutcome {
             ExecOutcome(ok: false, error: why, via: "none", observed: detail.map { ["detail": $0] } ?? [:])
         }
         if mode == .guide && !cmd.isGuideSafe { return fail(Self.guideRefusal) }
-        guard let name = targetApp, let pid = Apps.find(name)?.processIdentifier else { return fail("no_target_app") }
-        guard expected.pid == pid, node.pid == pid else { return fail("off_target_element") }
+        let shared = sharedPIDs()
+        guard !shared.isEmpty else { return fail("no_target_app") }
+        let pid = expected.pid
+        guard shared.contains(pid), node.pid == pid else { return fail("off_target_element") }
+        elementPID = targetApps.count > 1 ? pid : nil
+        defer { elementPID = nil }
         let now = ElementReader.snapshot(node)
         if let why = ElementCheck.changed(expected, now) { return fail("stale_target", why) }
         guard let now else { return fail("stale_target", "element gone") }

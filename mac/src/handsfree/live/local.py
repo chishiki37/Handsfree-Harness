@@ -25,6 +25,8 @@ OpenAI's, so this backend asks for only what they share:
 - **ws:// on loopback.** An http:// base URL becomes ws://; config.py refuses
   cleartext to any host but this Mac unless HANDSFREE_ALLOW_CLEARTEXT_BASE_URL=1.
 
+A MiniCPM-o model is not turn-based: `create` hands it to live/duplex.py.
+
 Tested against oMLX's /v1/realtime. Other servers that follow the OpenAI
 Realtime shape with client-side turns should work the same way.
 """
@@ -232,7 +234,11 @@ class LocalRealtimeBackend(OpenAIRealtimeBackend):
                     t.cancel()
 
 
-def create(model: str, config, **kw) -> LocalRealtimeBackend:
+def create(model: str, config, **kw):
+    from . import duplex
+
+    if duplex.wanted(model, config):
+        return duplex.create(model, config, **kw)  # MiniCPM-o: listens, watches and talks at once
     if not model:
         raise ValueError("local-realtime needs a model name: local-realtime:<model id on your server>")
     backend = LocalRealtimeBackend(

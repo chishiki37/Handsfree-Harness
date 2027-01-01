@@ -1,5 +1,6 @@
 """Per-run bridge from the streaming planner to an acknowledging client."""
 
+import asyncio
 import base64
 import math
 import os
@@ -17,6 +18,7 @@ from ..brain.loop import STOPPED_BEFORE_SEND, Brain
 from ..clock import ActionTiming
 from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, HARNESS_VERBS, MUTATING, Command, describe_command, parse_line
 from ..elements import _clean_text
+from .. import shared_apps
 from ..harness import cua
 from ..platforms import resolve_platform
 from ..act.keys import normalize_key
@@ -83,6 +85,11 @@ def crop_png(frame, a):
 # screen that changed since cannot make them act on the wrong thing.
 READS_ITS_FRAME = frozenset({"inspect"})
 
+# The lines that need the mouse, the keyboard or the front app. A `release` is
+# not one: it lets go, whatever the user does.
+ACTS = frozenset(MUTATING | {"move"})
+USER_BUSY = "the user is using the mouse or keyboard"
+
 
 def stale(cmd, frame, latest, now):
     if cmd.verb in ELEMENT_REF_VERBS:
@@ -109,6 +116,12 @@ def stale(cmd, frame, latest, now):
             return im.crop(box).tobytes()
 
     return pixels(frame) != pixels(latest)
+
+
+def _same_picture(a, b) -> bool:
+    """The same screen in the same size. A frame's display comes a moment after it."""
+    one, other = (f.meta.get("display") if f.meta.get("meta_received") else None for f in (a, b))
+    return (a.width, a.height) == (b.width, b.height) and (one == other or None in (one, other))
 
 
 def _reported_name(name: str) -> str:
@@ -214,7 +227,13 @@ class WireGate(SafetyGate):
         finally:
             if getattr(s, "confirming", None) == key:
                 s.confirming = None
-        await s.label("Working")
+        if getattr(s, "steps_aside", bool)():
+            # They answered with the mouse, which is still moving: the line
+            # waits until it is still, and is then sent as it was allowed.
+            s.just_asked = approved is True
+            await s.label("Listening")
+        else:
+            await s.label("Working")
         return approved is True
 
     async def finalize(self, cmd, v):
@@ -318,7 +337,22 @@ class WireSink(Executor):
                 s.last_scroll = (s.clock.now(), cmd.args["dx"], cmd.args["dy"])
             return res
         s.validate_mode(s.mode)
-        if stale(cmd, frame, s.ring.newest(), s.clock.now()):
+        aside = getattr(s, "steps_aside", bool)()
+        if aside and cmd.verb == "wait":
+            # Waited for here: the client counts a wait as acting, and one move
+            # of the mouse ended it. Its number is free again: the client never
+            # had this line, and its reports name the last one it ran.
+            s.serial -= 1
+            until = s.clock.now() + cmd.args["ms"] / 1000
+            while (left := until - s.clock.now()) > 0 and not self.stopping():
+                await asyncio.sleep(min(left, 0.2))
+            return ExecResult(cmd, posted_t=s.clock.now())
+        if aside and cmd.verb in ACTS and not self.releasing() and not await s.quiet():
+            return ExecResult(cmd, error=USER_BUSY)
+        # In a job that a Live model handed over, a scroll presses nothing: an
+        # answer that is still being written may move under it.
+        reads_on = cmd.verb == "scroll" and bool(getattr(getattr(s, "planning", None), "handed_over", ""))
+        if not reads_on and stale(cmd, frame, s.ring.newest(), s.clock.now()):
             return ExecResult(cmd, error="stale_target")
         if cmd.verb == "inspect":
             await s.emit("ink.draw", shape="rect", params=cmd.args, color="#4285ff", ttl_ms=1200)
@@ -331,6 +365,11 @@ class WireSink(Executor):
         )
         if point := target(cmd, frame):
             item["target"] = point
+        newest = s.ring.newest() if reads_on else None
+        if newest is not None and _same_picture(frame, newest):
+            # The client refuses a line for a place that changed since its
+            # frame. A page that is still being written then never scrolled.
+            item["frame_seq"] = newest.seq
         if cmd.verb == "copy":
             # The picture is cut from the frame the model looked at, so it is
             # exactly what it asked for and nothing the client did not send.
@@ -348,7 +387,8 @@ class WireSink(Executor):
                 # element's centre if AX focus fails (ax_focus_failed).
                 item["ax_only"] = True
         decided = s.clock.now()
-        await s.label("Working")
+        if not aside or cmd.verb in ACTS:
+            await s.label("Working")
         if self.stopping():
             # A stop or interrupt landed while the label went out: post nothing.
             return ExecResult(cmd, error=STOPPED_BEFORE_SEND)
@@ -356,7 +396,11 @@ class WireSink(Executor):
             # A hold can arrive during the gate, confirmation or label. Even
             # after recovery this line still belongs to its pre-hold frame.
             return ExecResult(cmd, error=s.held_message())
+        if (cmd.verb in MUTATING or cmd.verb == "open") and cmd.verb != "release" and shared_apps.nothing_shared(s):
+            return ExecResult(cmd, error="no_target_app: Private mode is on and no app is picked")
         hands = getattr(getattr(s, "harness", None), "hands", None)
+        if shared_apps.private(s):
+            hands = None  # Cua finds windows by app name, without the client's checks
         if hands is not None and cmd.verb in cua.VERBS:
             # Checked like any line, and sent another way (harness/cua.py).
             try:
@@ -367,7 +411,11 @@ class WireSink(Executor):
                 s.acted.append((s.clock.now(), cmd.verb, cmd.raw))
             return ExecResult(cmd, error=why, posted_t=None if why else s.clock.now())
         s.sent_cmd_id = s.cmd_id
-        reply = await s.request(s.cmd_id, "computer.commands", 30, cmds=[item])
+        s.in_flight = cmd.verb
+        try:
+            reply = await s.request(s.cmd_id, "computer.commands", 30, cmds=[item])
+        finally:
+            s.in_flight = ""
         if not reply or reply.get("ok") is not True:
             return ExecResult(cmd, error=(reply or {}).get("error") or "no acknowledgement")
         if cmd.verb in MUTATING:
@@ -415,8 +463,8 @@ RECOVERY_HINTS = {
     "inside one of its windows first; system-wide shortcuts such as Spotlight do not work here.",
     "open_not_found": "no app or folder has that name on this computer. Use the exact app name, or do the job "
     "in an app that is already open.",
-    "off_target_app": "this session is limited to one app, so another app or a folder cannot be opened. Do the "
-    "task inside the shared app, or tell the user with say what you need them to share.",
+    "off_target_app": "this session is limited to what the user shares, so another app or a folder cannot be opened. Do "
+    "the task inside a shared app, or tell the user with say what you need them to share.",
     "element_disabled": "that element is disabled right now. Look at the screenshot for what must happen first.",
     "off_target_element": "that element is not in the app you are working in. Use the elements listed this turn.",
     "background_focus": "focusing that element would bring its app to the front, which Background mode never "
@@ -479,7 +527,15 @@ class SessionBrain(Brain):
     def notes_app(self):
         """The target app when the session has one (input goes only there),
         else the app the client reports in front."""
-        return self.executor.s.target_app or self.frontmost_app()
+        return shared_apps.in_use(self.executor.s)
+
+    def notes_now(self):
+        """Several shared apps: the notes of each, since one turn can go from
+        one to another. Else the notes of the app in use."""
+        s = self.executor.s
+        if self.app_notes is None or not shared_apps.several(s):
+            return super().notes_now()
+        return [got for got in map(self.app_notes.for_app, shared_apps.names(s)) if got]
 
     def clicks_keep_app(self):
         """Keys go to the target's process whatever a click hits: Background
@@ -488,6 +544,8 @@ class SessionBrain(Brain):
         target, keys follow the app in front or the app last pointed at, and a
         click on a covered part of a window moves them."""
         s = self.executor.s
+        if shared_apps.several(s):
+            return False  # a click on another shared app moves them
         return bool(s.target_app) and (s.mode == "background" or bool(s.private_capture))
 
     async def front_bundle(self):
@@ -660,6 +718,20 @@ class SessionBrain(Brain):
             # many on screen, drawing paused), or an inspect the client failed:
             # the model gets the feedback line, nothing was acted on, the run
             # goes on. Interrupting here dropped the turn's `done` (public #938).
+            return
+        if error == USER_BUSY:
+            # Not a refusal: the user came first. The next turn looks, and goes on.
+            self._done_summary = None
+            if self._turn_actions and self._turn_actions[-1] == cmd.as_written:
+                self._turn_actions.pop()
+            if self.feedback and USER_BUSY in self.feedback[-1]:
+                self.feedback.pop()
+            part = " Part of the text may be there already: type only what is missing." if cmd.verb == "type" else ""
+            self.feedback.append(
+                f"The user used the mouse or keyboard, so {cmd.as_written[:80]} may not have run. They want the job to go "
+                f"on. Look at the screen, go back to the app you were in if another is in front, and go on from there.{part}"
+            )
+            self.interrupt("user input")
             return
         if error or timing.extra.get("verdict") == "deny":
             self._done_summary = None

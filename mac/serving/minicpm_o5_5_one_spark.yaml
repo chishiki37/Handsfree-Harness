@@ -1,0 +1,51 @@
+# MiniCPM-o 5.5 as a full-duplex Live on ONE DGX Spark, with vLLM-Omni.
+#
+# vLLM-Omni's own "thinker" profile (vllm_omni/deploy/minicpmo_5_5.yaml) runs
+# the BF16 model over two GPUs. This is the same profile on one GPU, for an
+# NVFP4 build. It hears, sees, calls tools and writes; Handsfree reads its
+# replies out. The speech stages are left out: they would share the one GPU
+# with the model, which has one second for each second.
+#
+# NOT TESTED ON A SPARK. Start it as LIVE-DUPLEX.md says, then run
+# scripts/probe_duplex.py.
+pipeline: minicpmo_5_5_thinker_only
+session_mode: duplex
+async_chunk: false
+cuda_mps: false
+trust_remote_code: true
+enable_prefix_caching: false
+dtype: bfloat16
+
+duplex_session:
+  max_sessions: 2 # one for you, one so a dropped connection can come back at once
+  max_pending_output_bytes_per_session: 8388608
+
+stages:
+  - stage_id: 0
+    devices: "0"
+    tensor_parallel_size: 1
+    max_num_seqs: 2
+    max_model_len: 98304
+    max_num_batched_tokens: 8192
+    # A Spark's memory is shared with the system. 0.6 of it is about 72 GB.
+    # Out of memory at start: lower max_model_len to 65536 first.
+    gpu_memory_utilization: 0.6
+    enable_flashinfer_autotune: false
+    enforce_eager: true
+    compilation_config:
+      custom_ops: [all]
+    async_scheduling: false
+    mamba_ssm_cache_dtype: float32
+    mm_encoder_tp_mode: data
+    attention_config:
+      flash_attn_version: 2
+    limit_mm_per_prompt:
+      image: 1
+      audio: 1
+    default_sampling_params:
+      temperature: 0.7
+      top_p: 0.8
+      top_k: 100
+      max_tokens: 20
+      repetition_penalty: 1.05
+      detokenize: true

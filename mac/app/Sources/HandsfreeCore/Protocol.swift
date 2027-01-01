@@ -131,7 +131,9 @@ public struct SessionCreate: Codable, Equatable, Sendable {
     public var mode: String
     public var input_backend: String
     public var target_app: String?
-    /// "screen" (whole display) or "app" (Private mode: only target_app's windows).
+    /// Every app Private mode shares, when it is more than one; `target_app` is the first.
+    public var target_apps: [String]?
+    /// "screen" (whole display) or "app" (Private mode: only the shared apps' windows).
     public var capture: String?
     /// false: the user turned confirmations off; the brain asks only before
     /// quitting an app or closing a window or tab.
@@ -140,7 +142,7 @@ public struct SessionCreate: Codable, Equatable, Sendable {
     /// "draw" (shapes, ink and the answer card), "draw.visible" (drawings are in the frames).
     public var capabilities: [String]?
 
-    public init(client: String = Handsfree.clientName, displays: [DisplayInfo], mode: InputMode, inputBackend: String, targetApp: String? = nil,
+    public init(client: String = Handsfree.clientName, displays: [DisplayInfo], mode: InputMode, inputBackend: String, targetApp: String? = nil, targetApps: [String] = [],
                 capture: CaptureMode = .defaultMode, confirmations: Bool = true,
                 capabilities: [String]? = Handsfree.capabilities) {
         self.client = client
@@ -148,7 +150,8 @@ public struct SessionCreate: Codable, Equatable, Sendable {
         self.modes = mode == .dryRun ? ["dry-run"] : ["dry-run", mode.rawValue]
         self.mode = mode.rawValue
         self.input_backend = inputBackend
-        self.target_app = targetApp
+        self.target_app = targetApp ?? targetApps.first
+        self.target_apps = targetApps.count > 1 ? targetApps : nil
         self.capture = capture.rawValue
         self.confirmations = confirmations ? nil : false
         self.capabilities = capabilities
@@ -654,6 +657,8 @@ public struct ClientState: Codable, Equatable, Sendable {
     public var frontmost_app: String?
     /// The bundle id of the app `frontmost_app` names, under the same rule.
     public var frontmost_bundle: String? = nil
+    /// With several shared apps: the one of `target_apps` that keys go to now.
+    public var active_app: String? = nil
     public var pointer: Point
     public var ax_focus: Focus?
     /// While the app holds every frame (a password field it cannot hide,

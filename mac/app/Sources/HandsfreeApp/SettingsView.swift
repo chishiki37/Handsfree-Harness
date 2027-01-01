@@ -27,8 +27,9 @@ struct SettingsView: View {
     @ObservedObject var state: AppState
     @StateObject var appNotes = AppNotesModel()
     @ViewState var reportNote: String?
-    @ViewState var noteApp = ""
-    @ViewState var noteText = ""
+    /// The apps ticked for instructions, and what is being written for each.
+    @ViewState var noteApps: [String] = []
+    @ViewState var noteTexts: [String: String] = [:]
     /// The app whose notes Remove is about to delete (asks first).
     @ViewState var removeNotesApp: String?
 
@@ -216,18 +217,19 @@ struct SettingsView: View {
             Card("What leaves your Mac") {
                 SettingRow("Share") {
                     PillPicker("Share", selection: $state.captureMode,
-                               options: [(value: CaptureMode.screen, title: "Whole screen"), (value: .app, title: "Private mode: one app")])
+                               options: [(value: CaptureMode.screen, title: "Whole screen"), (value: .app, title: "Private mode: chosen apps")])
                 }
                 if state.captureMode == .app {
-                    SettingRow("App to share") {
-                        PillPicker("App to share", selection: $state.privateApp, options: Self.named("Pick an app", Self.appChoices(state.privateApp)))
+                    SettingRow("Apps to share", note: "One or more. You can give instructions for each below.") {
+                        AppsPicker("Apps to share: \(AppsPicker.title)", running: AppState.shareableApps(), picked: state.privateApps,
+                                   toggle: state.toggleShared)
                     }
                 }
                 Note(state.sendingText + ".")
                 if state.voiceOn, !state.speechService.isLocal { Note(state.speechService.disclosure) }
                 Note(state.captureMode == .screen
                      ? "Every window on the display you are using streams to the model while Handsfree runs, plus your voice and the text of the app you are using."
-                     : "Only that app's windows are sent; everything else is blacked out, and Handsfree reads and acts in that app only.")
+                     : "Only the windows of the apps you ticked are sent; everything else is blacked out, and Handsfree reads and acts in those apps only.")
                 if state.companion.memoryEnabled {
                     Note(state.shownRecipients.allSatisfy { $0 == state.voiceTo } ? Disclosure.memoryLocal : Disclosure.memorySent)
                 }
@@ -248,29 +250,17 @@ struct SettingsView: View {
         }
     }
 
-    /// Menu entries for app names, with `first` for "none picked".
-    static func named(_ first: String, _ apps: [String]) -> [(value: String, title: String)] {
-        [(value: "", title: first)] + apps.map { (value: $0, title: $0) }
-    }
-
-    /// Running apps for the Private mode picker, keeping the saved one listed.
-    static func appChoices(_ saved: String) -> [String] {
-        var apps = AppState.shareableApps()
-        if !saved.isEmpty, !apps.contains(saved) { apps.insert(saved, at: 0) }
-        return apps
-    }
-
     var shortcuts: some View {
         SettingsPage("Shortcuts") {
             Card("Keys") {
                 SettingRow("Push to talk (hold)") {
-                    ShortcutRecorder(current: state.companion.talk, others: [state.companion.stop, state.companion.open, state.companion.live, state.companion.mute, state.companion.approve, state.companion.fresh, state.companion.part, state.companion.speak],
+                    ShortcutRecorder(current: state.companion.talk, others: [state.companion.stop, state.companion.open, state.companion.live, state.companion.mute, state.companion.approve, state.companion.fresh, state.companion.part, state.companion.speak, state.companion.hush],
                                      clearable: false) { s in
                         if let s { state.companion.talk = s }
                     }
                 }
                 SettingRow("Open Handsfree") {
-                    ShortcutRecorder(current: state.companion.open, others: [state.companion.talk, state.companion.stop, state.companion.live, state.companion.mute, state.companion.approve, state.companion.fresh, state.companion.part, state.companion.speak],
+                    ShortcutRecorder(current: state.companion.open, others: [state.companion.talk, state.companion.stop, state.companion.live, state.companion.mute, state.companion.approve, state.companion.fresh, state.companion.part, state.companion.speak, state.companion.hush],
                                      clearable: true) { s in
                         state.companion.open = s
                     }
@@ -278,40 +268,45 @@ struct SettingsView: View {
                 if let note = state.openShortcutNote { Note(note, color: P.cutaway) }
                 SettingRow("Turn Live on or off") {
                     ShortcutRecorder(current: state.companion.live,
-                                     others: [state.companion.talk, state.companion.stop, state.companion.open, state.companion.mute, state.companion.approve, state.companion.fresh, state.companion.part, state.companion.speak],
+                                     others: [state.companion.talk, state.companion.stop, state.companion.open, state.companion.mute, state.companion.approve, state.companion.fresh, state.companion.part, state.companion.speak, state.companion.hush],
                                      clearable: true) { s in state.companion.live = s }
                 }
                 SettingRow("Mute or unmute Live") {
                     ShortcutRecorder(current: state.companion.mute,
-                                     others: [state.companion.talk, state.companion.stop, state.companion.open, state.companion.live, state.companion.approve, state.companion.fresh, state.companion.part, state.companion.speak],
+                                     others: [state.companion.talk, state.companion.stop, state.companion.open, state.companion.live, state.companion.approve, state.companion.fresh, state.companion.part, state.companion.speak, state.companion.hush],
                                      clearable: true) { s in state.companion.mute = s }
                 }
                 SettingRow("Start a new topic in Live", note: "Live forgets the conversation so far. What was said stays in the log.") {
                     ShortcutRecorder(current: state.companion.fresh,
-                                     others: [state.companion.talk, state.companion.stop, state.companion.open, state.companion.live, state.companion.mute, state.companion.approve, state.companion.part, state.companion.speak],
+                                     others: [state.companion.talk, state.companion.stop, state.companion.open, state.companion.live, state.companion.mute, state.companion.approve, state.companion.part, state.companion.speak, state.companion.hush],
                                      clearable: true) { s in state.companion.fresh = s }
                 }
                 SettingRow("Ask about a part of the screen", note: "Drag over the part, then type or say your question. Esc cancels.") {
                     ShortcutRecorder(current: state.companion.part,
-                                     others: [state.companion.talk, state.companion.stop, state.companion.open, state.companion.live, state.companion.mute, state.companion.approve, state.companion.fresh, state.companion.speak],
+                                     others: [state.companion.talk, state.companion.stop, state.companion.open, state.companion.live, state.companion.mute, state.companion.approve, state.companion.fresh, state.companion.speak, state.companion.hush],
                                      clearable: true) { s in state.companion.part = s }
                 }
                 SettingRow("Speak replies or stop", note: "Turns spoken replies on or off, like Read aloud on Home.") {
                     ShortcutRecorder(current: state.companion.speak,
-                                     others: [state.companion.talk, state.companion.stop, state.companion.open, state.companion.live, state.companion.mute, state.companion.approve, state.companion.fresh, state.companion.part],
+                                     others: [state.companion.talk, state.companion.stop, state.companion.open, state.companion.live, state.companion.mute, state.companion.approve, state.companion.fresh, state.companion.part, state.companion.hush],
                                      clearable: true) { s in state.companion.speak = s }
+                }
+                SettingRow("Stop the reply being read", note: "Only that one. The next reply is read out again.") {
+                    ShortcutRecorder(current: state.companion.hush,
+                                     others: [state.companion.talk, state.companion.stop, state.companion.open, state.companion.live, state.companion.mute, state.companion.approve, state.companion.fresh, state.companion.part, state.companion.speak],
+                                     clearable: true) { s in state.companion.hush = s }
                 }
                 Note("By voice, in Live: \u{201C}new topic\u{201D}, \u{201C}Handsfree, mute\u{201D} or \u{201C}turn off live mode\u{201D}. To start Live by voice, hold the talk keys and say \u{201C}turn on live mode\u{201D}. While muted, only \u{201C}Handsfree, unmute\u{201D} is heard, and only when a speech model on this Mac does the listening.")
                 SettingRow("Stop everything") { Keycap(text: "Esc Esc") }
                 SettingRow("Also stop with") {
-                    ShortcutRecorder(current: state.companion.stop, others: [state.companion.talk, state.companion.open, state.companion.live, state.companion.mute, state.companion.approve, state.companion.fresh, state.companion.part, state.companion.speak],
+                    ShortcutRecorder(current: state.companion.stop, others: [state.companion.talk, state.companion.open, state.companion.live, state.companion.mute, state.companion.approve, state.companion.fresh, state.companion.part, state.companion.speak, state.companion.hush],
                                      clearable: true) { s in
                         state.companion.stop = s
                     }
                 }
                 SettingRow("Approve what it asks", note: "Works from any app while Handsfree is waiting for your OK. Return, Enter, Space or Tab can be used alone; other keys need ⌃, ⌥ or ⌘.") {
                     ShortcutRecorder(current: state.companion.approve,
-                                     others: [state.companion.talk, state.companion.stop, state.companion.open, state.companion.live, state.companion.mute, state.companion.fresh, state.companion.part, state.companion.speak],
+                                     others: [state.companion.talk, state.companion.stop, state.companion.open, state.companion.live, state.companion.mute, state.companion.fresh, state.companion.part, state.companion.speak, state.companion.hush],
                                      clearable: true, whileAsking: true) { s in state.companion.approve = s }
                 }
                 SettingRow("Say no to what it asks") { Keycap(text: "Esc") }
@@ -354,8 +349,8 @@ struct SettingsView: View {
     /// Per-app notes (#143): the brain keeps them and sends an app's notes
     /// only while that app is the one Handsfree works in or the one in front.
     var appNotesSection: some View {
-        Card("Notes for one app") {
-            Note("Instructions the model follows in one app only, such as how to sign emails in your mail app. An app's notes are sent only with requests while that app is the one Handsfree works in or the one in front, never for other apps. They never turn confirmations off.")
+        Card("Instructions for each app") {
+            Note("Tick one or more running apps, then say how Handsfree should work in each, such as how to sign emails in your mail app. An app's instructions are followed in that app only. They are sent while it is the one Handsfree works in, the one in front, or one you share in Private mode. They never turn confirmations off.")
             Note(Disclosure.appNotesLine(recipient: state.notesRecipient))
             if !appNotes.answer.enabled {
                 Note("Notes are off in the engine's config (app_notes = false), so none are sent.", color: P.ink3)
@@ -375,33 +370,55 @@ struct SettingsView: View {
                     }
                 }
             }
-            SettingRow("App") {
-                PillPicker("App", selection: $noteApp, options: Self.named("Choose a running app", appNotes.choices))
+            SettingRow("Apps") {
+                AppsPicker("Apps to instruct: \(AppsPicker.title)", running: appNotes.choices, picked: noteApps) { app in
+                    noteApps = SharedApps.toggle(app, in: noteApps)
+                }
             }
-            TextField("Note", text: $noteText, prompt: Text("One line, up to 200 characters")).textFieldStyle(.roundedBorder)
-            Button("Add note") {
-                appNotes.add(app: noteApp, note: noteText) { ok in if ok { noteText = "" } }
-            }
-            .buttonStyle(SecondaryButton())
-            .disabled(appNotes.working || noteApp.isEmpty || noteText.trimmingCharacters(in: .whitespaces).isEmpty)
+            ForEach(noteApps, id: \.self) { app in noteField(app) }
             if let why = appNotes.error { Note(why, color: .red) }
         }
         .confirmationDialog(
-            "Remove all notes for \(removeNotesApp ?? "this app")?",
+            "Remove all instructions for \(removeNotesApp ?? "this app")?",
             isPresented: Binding(get: { removeNotesApp != nil }, set: { if !$0 { removeNotesApp = nil } }),
             titleVisibility: .visible
         ) {
-            Button("Remove all notes", role: .destructive) {
+            Button("Remove all instructions", role: .destructive) {
                 if let app = removeNotesApp { appNotes.remove(app: app) }
                 removeNotesApp = nil
             }
             Button("Cancel", role: .cancel) { removeNotesApp = nil }
         } message: {
-            Text("Every note for this app is deleted. This cannot be undone.")
+            Text("Every instruction for this app is deleted. This cannot be undone.")
         }
         .onAppear {
             appNotes.refreshChoices()
             appNotes.refresh()
+            if state.captureMode == .app { noteApps = SharedApps.clean(state.privateApps + noteApps) }
+        }
+        .onChange(of: state.privateApps) { old, new in
+            // An app ticked for Private mode gets its line here; an unticked one loses it.
+            let kept = noteApps.filter { !old.contains($0) || new.contains($0) }
+            noteApps = SharedApps.clean(kept + new)
+        }
+    }
+
+    /// One app's line to write an instruction in.
+    private func noteField(_ app: String) -> some View {
+        let text = Binding(get: { noteTexts[app] ?? "" }, set: { noteTexts[app] = $0 })
+        return VStack(alignment: .leading, spacing: 4) {
+            Text(app).font(T.callout.weight(.semibold)).foregroundStyle(P.ink)
+            HStack(spacing: 8) {
+                TextField("Instructions for \(app)", text: text, prompt: Text("One line, up to 200 characters"))
+                    .textFieldStyle(.roundedBorder)
+                    .accessibilityLabel("Instructions for \(app)")
+                Button("Add") {
+                    appNotes.add(app: app, note: text.wrappedValue) { ok in if ok { noteTexts[app] = nil } }
+                }
+                .buttonStyle(SecondaryButton())
+                .accessibilityLabel("Add the instruction for \(app)")
+                .disabled(appNotes.working || text.wrappedValue.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
         }
     }
 

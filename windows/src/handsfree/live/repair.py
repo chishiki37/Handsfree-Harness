@@ -10,6 +10,7 @@ turn, or worse, runs as something else:
     click the red square     no @"...", so it read as prose
     scroll down 500 pixels   scroll needs X Y DX DY
     click({"target": ...})   a tool that does not exist
+    click @"a" type "b"      two commands on one line
 
 `repair_lines` rewrites those into the grammar before the line is resolved
 and safety-checked, so a mended line goes through exactly the same gate as a
@@ -23,7 +24,10 @@ meant. Used only for self-hosted backends (LiveAgent.lenient).
 
 from __future__ import annotations
 
+import json
 import re
+
+from ..commands import split_commands
 
 NOTCH_PX = 120  # instant.py: one scroll notch in screenshot pixels
 PAGE = 0.85  # instant.py: a page is 85% of the frame height
@@ -170,9 +174,12 @@ def repair_line(line: str, *, width: int | None = None, height: int | None = Non
     return raw
 
 
-def repair_lines(lines, *, width: int | None = None, height: int | None = None) -> list[str]:
-    """The batch with split items joined and each line mended. Never longer than the input."""
+def repair_lines(lines, *, width: int | None = None, height: int | None = None, apart: bool = False) -> list[str]:
+    """The batch with split items joined and each line mended. `apart`: several
+    commands on one line are taken apart first (full-duplex Live, Muse Glimmer)."""
     items = [str(x) for x in lines if str(x).strip()]
+    if apart:
+        items = [part for x in items for part in split_commands(_NAMED_REF.sub(r"@\2", x))]
     joined: list[str] = []
     i = 0
     while i < len(items):
@@ -263,8 +270,23 @@ def salvage_args(raw) -> dict | None:
     return None
 
 
-def normalize_act_args(args: dict) -> dict:
+def normalize_act_args(args: dict, *, texts: bool = False) -> dict:
     """`act` arguments under another name -> {"lines": [...]}. Unknown shapes are returned unchanged."""
+    if texts and isinstance(args, dict) and isinstance(args.get("lines"), str):
+        # A list written as one piece of text, at times with the rest of the
+        # call behind it (Muse Glimmer: '["press cmd+a"], "done": true').
+        text = args["lines"].strip()
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        if text.startswith("["):
+            try:
+                read, end = json.JSONDecoder().raw_decode(text)
+            except ValueError:
+                return args
+            if isinstance(read, list):
+                lines = [str(x) for x in read]
+                if re.match(r'\s*,\s*"done"\s*:\s*true\b', text[end:]):
+                    args = {"done": True, **args}
+        return {**args, "lines": lines}
     if not isinstance(args, dict) or "lines" in args:
         return args
     for key in ("line", "commands", "command", "actions", "action", "steps", "cmds", "cmd"):
@@ -274,3 +296,37 @@ def normalize_act_args(args: dict) -> dict:
         if isinstance(value, list) and value:
             return {"lines": [str(x) for x in value]}
     return args
+
+
+_NAMED_REF = re.compile(r"""@(["'])(t\d+)\1""")
+_NEXT_DRAWING = re.compile(r"\s+(?=(?:circle|ellipse|box|highlight|arrow|step|label|card|text|answer)\s+[@#\d\"])")
+_LABELLED = re.compile(r"""(?:step\s+\d+|label|card|text|circle|box)\s+(@(?:"[^"]*"|t\d+))(?:\s+\d+)?\s+"((?:[^"\\]|\\.)*)"\s*""")
+
+
+def draw_lines(lines) -> list[str]:
+    """Draw lines as MiniCPM-o writes them, in the grammar (30 December 2026):
+
+        circle @"t2" 40 step 1 @"t2" "we" step 2 @"t2" "to eat"
+
+    That is three drawings on one line. @"t2" is the place that `find` called
+    t2, and not something on the screen with that name, which it was searched
+    for during 42 seconds. And notes that all belong to one place would lie on
+    top of each other: they become one card.
+    """
+    out: list[str] = []
+    for line in lines:
+        line = _NAMED_REF.sub(r"@\2", str(line).strip())
+        start = quoted = 0
+        for i, c in enumerate(line):
+            if c == '"' and (i == 0 or line[i - 1] != "\\"):
+                quoted ^= 1
+            elif c == " " and not quoted and i > start and _NEXT_DRAWING.match(line, i):
+                out.append(line[start:i].strip())
+                start = i
+        out.append(line[start:].strip())
+    out = [line for line in out if line]
+    notes = [m for line in out if (m := _LABELLED.fullmatch(line))]
+    if len(notes) >= 2 and len({m.group(1) for m in notes}) == 1:
+        rest = [line for line in out if not _LABELLED.fullmatch(line) and line.split()[0] != "circle"]
+        return [*rest, 'answer "' + "\\n".join("- " + m.group(2) for m in notes) + '"']
+    return out

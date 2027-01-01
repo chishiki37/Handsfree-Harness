@@ -545,3 +545,76 @@ def test_a_change_stamped_with_the_dispatch_time_still_counts_as_a_change():
     _screen_moves_after_each_action(brain)
     result = asyncio.run(brain.run("submit the form"))
     assert result.status == "done" and result.turns == 1 and len(provider.calls) == 1
+
+
+def handed(scripts):
+    brain, provider, backend, _ = make(
+        scripts, max_turns=8, dry_run=False, verify_done=False, app_response_timeout_s=0.01, early_done_threshold=None
+    )
+    brain.handed_over = True
+    return asyncio.run(brain.run("ask Grok Bot about Cuba")), provider, backend
+
+
+def test_a_job_handed_over_goes_on_when_the_model_only_announces_it():
+    """30 December 2026: "I'll analyse this" was taken for a question, and the
+    job was closed with nothing done and nobody told."""
+    result, provider, backend = handed(['say "I\'ll analyse Cuba with Grok Bot."\n', "click 10 10\n", 'done "No change."\n'])
+    assert result.status == "done" and result.summary == "No change." and result.turns == 3
+    assert any(e.kind == "mouse_down" for e in backend.posted)
+    assert "nothing was done on the computer" in "\n".join(str(m.content) for m in provider.calls[1]["messages"])
+
+
+def test_a_job_handed_over_is_not_done_before_it_began_but_is_when_said_twice():
+    result, provider, _ = handed(['done "Analysed."\n', 'done "It is all on the screen."\n'])
+    assert result.status == "done" and result.turns == 2 and result.summary == "It is all on the screen."
+
+
+def test_a_question_in_a_job_handed_over_still_reaches_the_user():
+    question = 'say "Which of the two bots?"\n'
+    result, *_ = handed(["click 10 10\n", question])
+    assert result.status == "asked" and result.turns == 2
+    result, *_ = handed([question, question])  # before it began: once more, then it is the user's
+    assert result.status == "asked" and result.turns == 2
+    result, *_ = handed(['say "I will."\n'] * 5)
+    assert result.status == "asked" and result.turns == 3
+
+
+GLUED = 'Opening Chrome to find Grok and start the Cuba brainstorm across all six dimensions.click 10 10'
+
+
+def test_a_command_stuck_to_the_end_of_a_sentence_runs():
+    """As Muse Glimmer wrote it 16 times in a row on 30 December 2026."""
+    brain, provider, backend, _ = make([GLUED + "\n", 'All is done now.done "No change."'], verify_done=False)
+    brain.handed_over = "told"
+    result = asyncio.run(brain.run("ask Grok Bot about Cuba"))
+    assert result.status == "done" and result.summary == "No change." and result.turns == 2
+    assert any(e.kind == "mouse_down" for e in backend.posted)
+
+
+def test_a_sentence_about_a_command_is_still_only_a_sentence():
+    from handsfree.commands import parse_all
+
+    for line in (
+        "I will look first. click 10 10",
+        "See docs.open the page there",
+        'Next I would press.press the button',
+        "readme.click 10 10",
+        "This is where I would.open it",
+        "Do not do this: click 10 10",
+    ):
+        assert parse_all(line, width=1280, height=800, glued=True) == [], line
+    (cmd,) = parse_all('Opening it.open "Grok Bot"', width=1280, height=800, glued=True)
+    assert cmd.verb == "open" and cmd.raw == 'open "Grok Bot"'
+    (cmd,) = parse_all("A new tab first.press cmd+t", width=1280, height=800, glued=True)
+    assert parse_all("A new tab first.press cmd+t", width=1280, height=800) == []  # any other planner: as before
+    assert cmd.verb == "press"
+
+
+def test_a_model_that_only_writes_sentences_is_told_and_then_stopped():
+    from handsfree.brain.loop import WORDS_STUCK
+
+    brain, provider, *_ = make(["I will open Chrome now.\n"], max_turns=40, dry_run=False, app_response_timeout_s=0.01)
+    brain.handed_over = "told"
+    result = asyncio.run(brain.run("ask Grok Bot"))
+    assert result.status == "stuck" and result.turns == 8 and result.error.startswith(WORDS_STUCK)
+    assert "only a sentence, and nothing ran" in "\n".join(str(m.content) for m in provider.calls[1]["messages"])

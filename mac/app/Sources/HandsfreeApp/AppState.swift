@@ -240,9 +240,19 @@ final class AppState: ObservableObject {
     }
     @Published var onboarded: Bool { didSet { defaults.set(onboarded, forKey: "onboarded") } }
     /// `screen` (default): the whole display goes to the model. `app`: Private
-    /// mode, only `privateApp`'s windows.
+    /// mode, only the windows of `privateApps`.
     @Published var captureMode: CaptureMode { didSet { defaults.set(captureMode.rawValue, forKey: "captureMode"); captureChanged(oldValue != captureMode) } }
-    @Published var privateApp: String { didSet { defaults.set(privateApp, forKey: "privateApp"); captureChanged(oldValue != privateApp && captureMode == .app) } }
+    /// The apps Private mode shares, one or more. Unticking one ends the session at once (`connect`).
+    @Published var privateApps: [String] {
+        didSet {
+            defaults.set(privateApps, forKey: "privateApps")
+            defaults.set(privateApps.first ?? "", forKey: "privateApp")  // what older versions read
+            captureChanged(oldValue != privateApps && captureMode == .app)
+        }
+    }
+    /// The bundle id each had when it was ticked, by name, so another app that
+    /// takes the same name is not shared.
+    private(set) var privateAppIDs: [String: String] = [:] { didSet { defaults.set(privateAppIDs, forKey: "privateAppIDs") } }
     /// The companies the user accepted in the disclosure (what Handsfree
     /// sends, and to whom). Stored as a set, so turning Live on or switching
     /// the model to a company not in it asks again before any frame or audio
@@ -338,12 +348,16 @@ final class AppState: ObservableObject {
         if speechTrouble != why { speechTrouble = why }
     }
 
-    /// Read aloud on Home, and the shortcut. On, it
-    /// says so out loud: you hear that it works, and in which voice.
+    /// Read aloud on Home, and the shortcut. Silent: the button shows that it is on.
     func toggleSpeech() {
         testVoice?.stop()
         voiceOn.toggle()
-        if voiceOn, !meeting.on { playTestReply("I will read replies out loud.") }
+    }
+
+    /// The shortcut that stops the reply being read out. Spoken replies stay on.
+    func stopReadout() {
+        testVoice?.stop()
+        session?.silence()
     }
 
     /// The running session keeps its voice; swap it for the new settings.
@@ -380,7 +394,8 @@ final class AppState: ObservableObject {
             if companion.talk != oldValue.talk || companion.stop != oldValue.stop || companion.open != oldValue.open
                 || companion.live != oldValue.live || companion.mute != oldValue.mute
                 || companion.approve != oldValue.approve || companion.fresh != oldValue.fresh
-                || companion.part != oldValue.part || companion.speak != oldValue.speak {
+                || companion.part != oldValue.part || companion.speak != oldValue.speak
+                || companion.hush != oldValue.hush {
                 shortcutsChanged?()
             }
             if companion.memoryEnabled != oldValue.memoryEnabled { sendMemory() }
@@ -638,7 +653,8 @@ final class AppState: ObservableObject {
         cursorSpeed = Theme.Buddy.Speed(rawValue: d.string(forKey: "cursorSpeed") ?? "") ?? .normal
         onboarded = d.bool(forKey: "onboarded")
         captureMode = CaptureMode(rawValue: d.string(forKey: "captureMode") ?? "") ?? .defaultMode
-        privateApp = d.string(forKey: "privateApp") ?? ""
+        privateApps = SharedApps.stored(d.stringArray(forKey: "privateApps"), legacy: d.string(forKey: "privateApp"))
+        privateAppIDs = d.dictionary(forKey: "privateAppIDs") as? [String: String] ?? [:]
         consent = Disclosure.Consent()
         speechModel = LocalSpeechModel.named(d.string(forKey: "speechModel"))?.id ?? ""
         liveProvider = LiveProviders.forApp(d.string(forKey: "liveProvider"))
@@ -969,8 +985,24 @@ final class AppState: ObservableObject {
                                    memoryOn: companion.memoryEnabled) + speaks
     }
 
-    /// The app Private mode shares, nil when none is picked.
-    var sharedApp: String? { privateApp.isEmpty ? nil : privateApp }
+    /// The apps Private mode shares, as said in a sentence; nil when none is picked.
+    var sharedApp: String? { SharedApps.phrase(privateApps) }
+
+    /// Tick or untick an app in Private mode's list.
+    func toggleShared(_ name: String) {
+        var ids = privateAppIDs
+        ids[name] = SharedApps.contains(privateApps, name) ? nil : Self.bundleID(of: name)
+        privateAppIDs = ids
+        privateApps = SharedApps.toggle(name, in: privateApps)
+    }
+
+    /// The bundle id of the running app with this name; nil when two different apps have it.
+    static func bundleID(of name: String) -> String? {
+        let ids = Set(NSWorkspace.shared.runningApplications
+            .filter { $0.activationPolicy == .regular && $0.localizedName == name }
+            .map { $0.bundleIdentifier ?? "" })
+        return ids.count == 1 ? ids.first.flatMap { $0.isEmpty ? nil : $0 } : nil
+    }
 
     var menuBarActivity: MenuBarActivity {
         MenuBarActivity(label: status == .connected ? label : .idle, microphoneOpen: listening || (live && !muted))
@@ -1018,7 +1050,7 @@ final class AppState: ObservableObject {
     }
 
     var menuBarTitle: String {
-        Disclosure.menuBarTitle(capture: captureMode, targetApp: sharedApp, recipients: recipients(includeLive: live),
+        Disclosure.menuBarTitle(capture: captureMode, targetApp: SharedApps.short(privateApps), recipients: recipients(includeLive: live),
                                 active: menuBarActivity.isActive, voiceTo: voiceTo)
     }
 
@@ -1270,7 +1302,8 @@ final class AppState: ObservableObject {
         cfg.mode = effectiveMode
         cfg.driveConsent = driveConsent
         cfg.captureMode = captureMode
-        cfg.targetApp = captureMode == .app ? sharedApp : nil  // Private mode: input and capture stay in that app
+        cfg.targetApps = captureMode == .app ? privateApps : []  // Private mode: input and capture stay in those apps
+        cfg.targetIDs = privateAppIDs
         cfg.confirmations = confirmRisky
         cfg.confirmCountdown = Double(countdown)
         cfg.captureEnabled = disclosureAccepted

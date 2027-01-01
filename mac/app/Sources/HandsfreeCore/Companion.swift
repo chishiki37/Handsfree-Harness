@@ -20,6 +20,8 @@ public struct CompanionSettings: Codable, Equatable, Sendable {
     public var part: Shortcut? = Shortcut.defaultPart
     /// Turns spoken replies on or off.
     public var speak: Shortcut? = Shortcut.defaultSpeak
+    /// Stops the reply that is being read out, and leaves spoken replies on (nil = none).
+    public var hush: Shortcut? = Shortcut.defaultHush
     /// Approves the action Handsfree is asking about, from any app (nil = none).
     public var approve: Shortcut? = Shortcut.defaultApprove
     /// Core Audio device UID of the chosen microphone; nil = system default.
@@ -72,7 +74,7 @@ public struct CompanionSettings: Codable, Equatable, Sendable {
         if let data = try? JSONEncoder().encode(self) { d.set(data, forKey: Self.defaultsKey) }
     }
 
-    enum CodingKeys: String, CodingKey { case talk, stop, open, live, mute, approve, fresh, part, speak, microphoneUID, memoryEnabled }
+    enum CodingKeys: String, CodingKey { case talk, stop, open, live, mute, approve, fresh, part, speak, hush, microphoneUID, memoryEnabled }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -87,6 +89,7 @@ public struct CompanionSettings: Codable, Equatable, Sendable {
         fresh = c.contains(.fresh) ? (try? c.decodeIfPresent(Shortcut.self, forKey: .fresh)) ?? nil : Shortcut.defaultFresh
         part = c.contains(.part) ? (try? c.decodeIfPresent(Shortcut.self, forKey: .part)) ?? nil : Shortcut.defaultPart
         speak = c.contains(.speak) ? (try? c.decodeIfPresent(Shortcut.self, forKey: .speak)) ?? nil : Shortcut.defaultSpeak
+        hush = c.contains(.hush) ? (try? c.decodeIfPresent(Shortcut.self, forKey: .hush)) ?? nil : Shortcut.defaultHush
         microphoneUID = try? c.decodeIfPresent(String.self, forKey: .microphoneUID)
         memoryEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .memoryEnabled)) ?? true
         // A saved shortcut that became unsafe (rules tightened) falls back.
@@ -99,6 +102,7 @@ public struct CompanionSettings: Codable, Equatable, Sendable {
         if let f = fresh, !ShortcutRules.allowed(f, others: [talk, stop, open, live, mute, approve].compactMap { $0 }) { fresh = nil }
         if let p = part, !ShortcutRules.allowed(p, others: [talk, stop, open, live, mute, approve, fresh].compactMap { $0 }) { part = nil }
         if let s = speak, !ShortcutRules.allowed(s, others: [talk, stop, open, live, mute, approve, fresh, part].compactMap { $0 }) { speak = nil }
+        if let h = hush, !ShortcutRules.allowed(h, others: [talk, stop, open, live, mute, approve, fresh, part, speak].compactMap { $0 }) { hush = nil }
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -112,6 +116,7 @@ public struct CompanionSettings: Codable, Equatable, Sendable {
         try c.encode(fresh, forKey: .fresh)
         try c.encode(part, forKey: .part)
         try c.encode(speak, forKey: .speak)
+        try c.encode(hush, forKey: .hush)
         try c.encodeIfPresent(microphoneUID, forKey: .microphoneUID)
         try c.encode(memoryEnabled, forKey: .memoryEnabled)
     }

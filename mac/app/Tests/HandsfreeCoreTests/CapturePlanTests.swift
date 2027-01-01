@@ -25,7 +25,9 @@ import Testing
         #expect(CaptureSource.choose(mode: .app, targetApp: "FixtureApp", appCapturable: false) == .refuse)
         #expect(CaptureSource.choose(mode: .app, targetApp: nil, appCapturable: false) == .refuse)
         #expect(CaptureSource.choose(mode: .app, targetApp: nil, appCapturable: true) == .refuse)
-        #expect(!CaptureMode.app.guardsFrames(targetApp: nil))
+        // No app picked is still Private mode: guarded and restricted, never "any app".
+        #expect(CaptureMode.app.guardsFrames(targetApp: nil))
+        #expect(CaptureMode.app.restrictsClicks(targetApp: nil))
     }
 
     /// handsfree-client connect: --capture wins; --target-app alone keeps Private mode so

@@ -86,9 +86,9 @@ public final class SecureFieldMask: @unchecked Sendable {
     let pageRefresh = 0.5
 
     private let lock = NSLock()
-    /// The last scan: its app, when, and the password fields found.
-    private var last: (pid: pid_t, at: Double, rects: [CGRect])?
-    private var scanning = false
+    /// The last scan of each app: when, and the password fields found.
+    private var last: [pid_t: (at: Double, rects: [CGRect])] = [:]
+    private var scanning = Set<pid_t>()
     private var pageChecks: [Int: (at: Double, result: PageCheck)] = [:]
     private var pageChecking = Set<Int>()
     private var trust: (at: Double, ok: Bool)?
@@ -118,16 +118,18 @@ public final class SecureFieldMask: @unchecked Sendable {
         let pageHold = webPage.flatMap { self.pageHold($0) }
         guard let pid else { return pageHold.map { .hold($0) } ?? .mask(out) }
         lock.lock()
-        let known = last?.pid == pid ? last?.rects ?? [] : []
-        let due = !scanning && (last?.pid != pid || now() - (last?.at ?? 0) >= ttl)
-        if due { scanning = true }
+        let known = last[pid]?.rects ?? []
+        let due = !scanning.contains(pid) && (last[pid].map { now() - $0.at >= ttl } ?? true)
+        if due { scanning.insert(pid) }
         lock.unlock()
         if due {
             let refresh: @Sendable () -> Void = { [self] in
                 let found = scan(pid)
                 lock.lock()
-                last = (pid, now(), found.rects)
-                scanning = false
+                let t = now()
+                last = last.filter { t - $0.value.at < 10 }
+                last[pid] = (t, found.rects)
+                scanning.remove(pid)
                 let first = found.capped && cappedLogged.insert(pid).inserted
                 lock.unlock()
                 if first {
@@ -180,6 +182,13 @@ public final class SecureFieldMask: @unchecked Sendable {
         case .capped: return .webPageTooLarge
         case .found, .failed: return .webFieldUnknown
         }
+    }
+
+    /// This app's password fields were read in the last ten seconds.
+    public func scanned(_ pid: pid_t) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return last[pid].map { now() - $0.at < 10 } ?? false
     }
 
     private func isTrusted() -> Bool {

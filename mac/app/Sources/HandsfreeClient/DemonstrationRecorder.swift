@@ -8,15 +8,15 @@ import HandsfreeCore
 /// It listens to the same input tap as Esc twice, and changes nothing. Keys
 /// are never noted: they only say when to read the field. A password field is
 /// reported as one, unread; terminals, password managers and Handsfree's own
-/// windows are left out. In Private mode only the shared app is seen.
+/// windows are left out. In Private mode only the shared apps are seen.
 ///
 /// Controls are read on a queue of its own, so a slow app never holds up
 /// input. Every element read belongs to an app with another pid than ours
 /// (our own windows are never read through Accessibility off the main thread).
 final class DemonstrationRecorder: @unchecked Sendable {
     private let send: (WatchStep) -> Void
-    /// Private mode: the only process whose controls may be read. nil: any app.
-    private let only: () -> pid_t?
+    /// Private mode: the only processes whose controls may be read.
+    private let only: () -> Set<pid_t>
     private let bound: Bool
     private let work = DispatchQueue(label: "handsfree.watch")
     /// Main thread: the input tap's side.
@@ -42,7 +42,7 @@ final class DemonstrationRecorder: @unchecked Sendable {
     }
 
     /// `only` is asked on the main thread. `bound`: Private mode, where no answer means nothing may be read.
-    init(bound: Bool, only: @escaping () -> pid_t?, send: @escaping (WatchStep) -> Void) {
+    init(bound: Bool, only: @escaping () -> Set<pid_t>, send: @escaping (WatchStep) -> Void) {
         self.bound = bound
         self.only = only
         self.send = send
@@ -136,7 +136,7 @@ final class DemonstrationRecorder: @unchecked Sendable {
     /// Main thread. nil: an app nothing is seen in.
     private func target(_ app: NSRunningApplication?) -> Target? {
         guard let app, app.processIdentifier != getpid(), !Demonstration.isClosed(bundleID: app.bundleIdentifier) else { return nil }
-        if bound, app.processIdentifier != only() { return nil }
+        if bound, !only().contains(app.processIdentifier) { return nil }
         return Target(pid: app.processIdentifier, name: app.localizedName ?? "")
     }
 

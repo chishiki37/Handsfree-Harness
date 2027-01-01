@@ -13,7 +13,16 @@ public struct SessionConfig {
     /// before anything else leaves the app. nil for any other brain: there
     /// the brain's own settings decide and this client can only be stricter.
     public var ownerToken: String?
-    public var targetApp: String?
+    /// The apps the session is limited to (Private mode: the apps the user
+    /// shares, one or more). Empty: any app.
+    public var targetApps: [String] = []
+    /// The bundle id each was picked with, by name (CaptureOptions.targetIDs).
+    public var targetIDs: [String: String] = [:]
+    /// The first of `targetApps`.
+    public var targetApp: String? {
+        get { targetApps.first }
+        set { targetApps = newValue.map { [$0] } ?? [] }
+    }
     /// `screen` (default): stream the whole display. `app`: Private mode.
     public var captureMode: CaptureMode = .defaultMode
     /// Ask before sending, deleting, paying or entering credentials. Off: ask
@@ -24,9 +33,13 @@ public struct SessionConfig {
     /// picks this shorter one. 10 matches the old hard cap.
     public var confirmCountdown: Double = 10
     public var capture = CaptureOptions()
-    /// Private mode with a target app: frames, element tables, AX answers and
-    /// the reported frontmost app stay limited to that app.
-    public var isPrivate: Bool { captureMode.guardsFrames(targetApp: targetApp) }
+    /// Private mode: frames, element tables, AX answers and the reported
+    /// frontmost app stay limited to the shared apps.
+    /// Decided by the capture mode alone: with no app picked nothing is
+    /// captured, read or acted in, instead of everything.
+    public var isPrivate: Bool { captureMode.sharedOnly }
+    /// Reading and acting stay in the target apps (none in Private mode with none picked).
+    var isLimited: Bool { isPrivate || !targetApps.isEmpty }
     public var captureEnabled = true
     /// Without an overlay (handsfree-client), confirmations are answered by this policy.
     public var autoConfirm: Bool? = nil
@@ -150,7 +163,7 @@ public final class ClientSession {
     var capturer: ScreenCapturer?
     var tap: UserInputTap?
     /// Sees what the user does while the engine says `watching`.
-    private lazy var recorder = DemonstrationRecorder(bound: config.isPrivate, only: { [weak self] in self?.capturer?.bound?.pid }) { [weak self] step in
+    private lazy var recorder = DemonstrationRecorder(bound: config.isPrivate, only: { [weak self] in Set((self?.capturer?.boundNow ?? []).map(\.pid)) }) { [weak self] step in
         self?.send(EventType.watchStep, step)
     }
     /// A confirmation pill is up (set when it is asked for, cleared when it is answered or times out).
@@ -246,31 +259,67 @@ public final class ClientSession {
         speakLive = config.speakLive
         self.overlay = overlay
         executor = Executor(mode: config.mode, targetApp: config.targetApp, clock: clock)
+        executor.targetApps = config.targetApps
+        executor.sharedOnly = config.isPrivate
         executor.restrictClicksToTarget = config.captureMode.restrictsClicks(targetApp: config.targetApp)
-        simulation.targetApp = config.targetApp  // element commands check the target even in dry-run
+        simulation.sharedOnly = config.isPrivate
+        simulation.targetApps = config.targetApps  // element commands check the target even in dry-run
         connection = BrainConnection(url: config.brainURL)
         history = FrameHistory(staleMs: config.staleMs)
         let browser: () -> URL? = { [weak self] in
             guard let self, let target = self.config.targetApp else { return nil }
-            let bound = self.capturer?.bound
-            guard !self.config.isPrivate || bound != nil,
-                  let bundle = AXSearch.app(target: target, bound: bound)?.bundleURL?.standardizedFileURL else { return nil }
-            // Only an app registered for both web schemes, never an arbitrary URL handler.
-            for scheme in ["https", "http"] {
-                guard let sample = URL(string: "\(scheme)://example.com"),
-                      NSWorkspace.shared.urlsForApplications(toOpen: sample).contains(where: { $0.standardizedFileURL == bundle })
-                else { return nil }
+            let bound = self.capturer?.boundNow ?? []
+            let apps: [NSRunningApplication?]
+            if self.config.isPrivate {
+                // The one in use first, when it is a browser. None verified: no link opens.
+                let front = Apps.frontmost?.processIdentifier
+                let order = bound.filter { $0.pid == front } + bound.filter { $0.pid != front }
+                apps = order.map { AXSearch.app(target: target, bound: $0) }
+            } else {
+                apps = [AXSearch.app(target: target, bound: bound.first)]
             }
-            return bundle
+            return apps.compactMap { $0?.bundleURL?.standardizedFileURL }.first { Self.isBrowser($0) }
         }
         executor.targetBrowser = browser
-        // Private Drive types only while the app capture is bound to is in front.
-        executor.boundTarget = { [weak self] in
-            guard let self, self.config.isPrivate else { return nil }
-            return self.capturer?.bound
+        // Private mode acts only in the processes capture is bound to. Nothing
+        // bound (yet, or any more): an empty list, so nothing is sent.
+        if config.isPrivate {
+            executor.boundTargets = { [weak self] in self?.capturer?.boundNow ?? [] }
+            simulation.boundTargets = { [weak self] in self?.capturer?.boundNow ?? [] }
         }
         simulation.targetBrowser = browser
         if let s = config.speech { setSpeech(s, key: config.speechKey) }
+    }
+
+    /// Only an app registered for both web schemes, never an arbitrary URL handler.
+    private static func isBrowser(_ bundle: URL) -> Bool {
+        for scheme in ["https", "http"] {
+            guard let sample = URL(string: "\(scheme)://example.com"),
+                  NSWorkspace.shared.urlsForApplications(toOpen: sample).contains(where: { $0.standardizedFileURL == bundle })
+            else { return false }
+        }
+        return true
+    }
+
+    /// The shared process in use, for reading its controls: the one in front,
+    /// or in Background the one acted in last. `shared` is what capture is bound to.
+    static func inUse(_ shared: [ProcessIdentity], front: pid_t?, last: pid_t?, actsBehind: Bool) -> ProcessIdentity? {
+        let pid = SharedApps.active(shared.map(\.pid), wanted: actsBehind ? [last, front] : [front, last])
+        return shared.first { $0.pid == pid } ?? shared.first
+    }
+
+    private var actsBehind: Bool { config.mode == .background }
+
+    /// The process whose controls may be read now. In Private mode only one
+    /// that capture is bound to; nil: read nothing.
+    var boundInUse: ProcessIdentity? {
+        Self.inUse(capturer?.boundNow ?? [], front: Apps.frontmost?.processIdentifier, last: executor.lastPID, actsBehind: actsBehind)
+    }
+
+    /// The pids of the apps the session is limited to. Private mode: only those capture is bound to.
+    var limitPIDs: [pid_t] {
+        if config.isPrivate { return (capturer?.boundNow ?? []).map(\.pid) }
+        return config.targetApps.compactMap { ScreenCapturer.targetProcess($0)?.processIdentifier }
     }
 
     /// Swap the voice (Settings > Voice changed): stops the old one first.
@@ -314,6 +363,12 @@ public final class ClientSession {
 
     /// Silence now (talk shortcut, Esc). Queued lines are dropped too.
     public func stopSpeaking() { speaker?.stop() }
+
+    /// The same, and what a Live model with a voice of its own has sent so far.
+    public func silence() {
+        stopSpeaking()
+        voice.flush()
+    }
 
     /// One Esc: stop talking and wipe the drawings (the brain hears it).
     /// Esc twice still stops everything.
@@ -406,6 +461,7 @@ public final class ClientSession {
         connection.onEvent = nil
         connection.onOpen = nil
         connection.onClose = nil
+        executor.revoke()  // before halt, which waits for the command that is still running
         halt(nack: nil)
         appObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
         appObservers.removeAll()
@@ -424,7 +480,7 @@ public final class ClientSession {
 
     func opened() {
         let displays = Displays.all().map(Displays.info)
-        let create = SessionCreate(displays: displays, mode: config.mode, inputBackend: executor.inputBackend, targetApp: config.targetApp,
+        let create = SessionCreate(displays: displays, mode: config.mode, inputBackend: executor.inputBackend, targetApps: config.targetApps,
                                    capture: config.captureMode, confirmations: config.confirmations, capabilities: capabilities)
         var data = (try? JSONValue.from(create)) ?? [:]
         if case .object(var o) = data {
@@ -493,8 +549,12 @@ public final class ClientSession {
         return c
     }
 
-    func startCapture() {
+    /// `keeping`: the shared processes the capturer before this one had
+    /// verified. Input may go on in those while this one starts; it then
+    /// binds from scratch, and keeps none of them when it cannot start.
+    func startCapture(keeping: [ProcessIdentity] = []) {
         let c = newCapturer()
+        c.boundAll = keeping
         c.onLog = { [weak self] m in DispatchQueue.main.async { self?.events.log(m) } }
         c.onHold = { [weak self] why, since in
             DispatchQueue.main.async { self?.heldFrames(why, since: since) }
@@ -509,6 +569,13 @@ public final class ClientSession {
                 }
             }
         }
+        let ex = executor, behind = actsBehind
+        c.workingPID = { [weak c] in
+            Self.inUse(c?.boundAll ?? [], front: Apps.frontmost?.processIdentifier, last: ex.lastPID, actsBehind: behind)?.pid
+        }
+        c.onSharedAppBack = { [weak self, weak c] in
+            DispatchQueue.main.async { if let c { self?.sharedAppBack(c) } }
+        }
         capturer = c
         capturing = true
         Task {
@@ -521,11 +588,25 @@ public final class ClientSession {
         watchTargetApp()
     }
 
+    private var lastRebind = Date.distantPast
+
+    /// Another shared app opened, or came back after it quit: capture starts
+    /// again and binds to every shared process there is now. At most every ten seconds.
+    func sharedAppBack(_ source: ScreenCapturer) {
+        guard capturer === source, !source.stopped, connection.isOpen, capturing, Date().timeIntervalSince(lastRebind) >= 10 else { return }
+        lastRebind = Date()
+        events.log("capture: another shared app has a window, starting again with it")
+        let verified = source.boundNow
+        source.stop()
+        startCapture(keeping: verified)
+    }
+
     private var lastCaptureFailure: String?
 
     /// The socket can be healthy even when capture never produced a frame.
     /// Keep system error text and private app names out of the overlay.
     func captureStartFailed(_ source: ScreenCapturer, error: Error, permitted: Bool) {
+        source.boundAll = []
         guard capturer === source, !source.stopped else { return }
         capturing = false
         let cause = error as NSError
@@ -533,7 +614,8 @@ public final class ClientSession {
         if !permitted {
             message = "Check Screen Recording permission"
         } else if cause.domain == "Handsfree", cause.code == 2 {
-            message = source.options.targetApp == nil ? "Choose an app to share" : "Show the shared app's window"
+            message = source.options.targetApp == nil ? "Choose an app to share"
+                : source.options.targetApps.count > 1 ? "Show a window of a shared app" : "Show the shared app's window"
         } else {
             message = "Screen capture failed. Try reconnecting."
         }
@@ -572,7 +654,10 @@ public final class ClientSession {
 
     func configCapture() -> CaptureOptions {
         var o = config.capture
-        if o.targetApp == nil { o.targetApp = config.targetApp }
+        if o.targetApps.isEmpty {
+            o.targetApps = config.targetApps
+            o.targetIDs = config.targetIDs
+        }
         o.mode = config.captureMode
         // Screen mode: the display the user is working on (the pointer's).
         if o.mode == .screen, let d = Displays.containing(Displays.pointer) { o.displayID = d.id }
@@ -705,8 +790,8 @@ public final class ClientSession {
 
     func targetFrontmost() -> Bool {
         if let check = targetFrontmostCheck { return check() }
-        guard let t = config.targetApp, let pid = Apps.find(t)?.processIdentifier else { return false }
-        return Apps.frontmost?.processIdentifier == pid
+        guard let front = Apps.frontmost?.processIdentifier else { return false }
+        return limitPIDs.contains(front)
     }
 
     /// Private mode: Insert types only into the shared app. Background mode
@@ -777,7 +862,9 @@ public final class ClientSession {
         // Private mode, the process the capture is bound to); the query's own
         // `app` is ignored.
         let target = config.targetApp ?? q.app
-        let bound = config.isPrivate ? capturer?.bound : nil
+        let isPrivate = config.isPrivate
+        let bound = isPrivate ? boundInUse : nil
+        let shown = config.targetApps.count > 1 ? Set(limitPIDs) : []
         let mapping = latest
         let t0 = Date()
         // Only when the brain asks (config live_clipboard, off by default):
@@ -788,13 +875,15 @@ public final class ClientSession {
             // Waited behind a slow one until nobody is listening for the
             // answer: reading now would only make the next one late too.
             if Date().timeIntervalSince(t0) > (q.menus == true ? 3 : 2) { return }
-            let app = AXSearch.app(target: target, bound: bound)
+            let app = isPrivate && bound == nil ? nil : AXSearch.app(target: target, bound: bound)
             // A Chromium browser or Electron app reports what is in its page
             // only when asked to (without it, "Search" on a web page was
             // Chrome's own "Tab search" button). Read first, set once.
             if let pid = app?.processIdentifier, pid != getpid() { SecureFieldMask.enableManualAccessibility(pid: pid) }
             let (name, els) = AXSearch.elements(of: app, mapping: mapping)
-            let wins = AXSearch.windowRects(of: app, mapping: mapping)
+            // Every shared app's windows: that is what the picture shows.
+            let wins = shown.isEmpty ? AXSearch.windowRects(of: app, mapping: mapping)
+                : mapping.map { CaptureSource.maskRects(windows: ScreenCapturer.windowBounds(pids: shown), mapping: $0) } ?? []
             let menus = q.menus == true ? AXSearch.menus(of: app) : nil
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -887,7 +976,7 @@ public final class ClientSession {
     /// the newest frame waiting goes next.
     func refreshElements(seq: UInt32, mapping: Mapping) {
         guard config.targetApp != nil, !stopped else { return }
-        let bound = capturer?.bound
+        let bound = config.isPrivate ? boundInUse : capturer?.bound
         if config.isPrivate && bound == nil { return }
         if readingElements {
             pendingElements = (seq, mapping)
@@ -994,7 +1083,8 @@ public final class ClientSession {
         let front = Apps.inFront
         let p = Displays.pointer
         guard !busy || force else { return }
-        let targetPID = config.targetApp.flatMap { t in capturer?.bound?.pid ?? ScreenCapturer.targetProcess(t)?.processIdentifier }
+        let limits = limitPIDs
+        let targetPID = limits.first { $0 == front?.processIdentifier } ?? limits.first
         let frontName = Self.reportedFrontmost(name: front?.localizedName, pid: front?.processIdentifier,
                                                hasTarget: config.isPrivate, targetPID: targetPID)
         // What Space or Return would press, for the brain's safety gate: read
@@ -1004,9 +1094,11 @@ public final class ClientSession {
         // Each read carries the last command that had run when it started
         // (`after_cmd`): the brain discards a read that a later focus-moving
         // command may have made stale, however late the read arrives.
-        if AXPermission.trusted, !readingFocus {
+        let reads = config.isPrivate ? boundInUse : capturer?.bound
+        if config.isPrivate && reads == nil { lastFocus = nil }  // no shared app to read: an older focus says nothing
+        if AXPermission.trusted, !readingFocus, !config.isPrivate || reads != nil {
             readingFocus = true
-            let app = AXSearch.app(target: config.targetApp, bound: capturer?.bound)
+            let app = AXSearch.app(target: config.targetApp, bound: reads)
             let after = lastRanCmd
             DispatchQueue.global(qos: .utility).async { [weak self] in
                 let f = AXSearch.focus(of: app)
@@ -1028,6 +1120,10 @@ public final class ClientSession {
             Self.reportedFrontmost(name: front?.bundleIdentifier, pid: front?.processIdentifier,
                                    hasTarget: config.isPrivate, targetPID: targetPID),
             frontPID: front?.processIdentifier, keysPID: executor.targetPID(at: nil))
+        // Several shared apps: which of them keys go to now, by the name it was picked under.
+        if config.targetApps.count > 1, let pid = executor.targetPID(at: nil), limits.contains(pid) {
+            s.active_app = config.targetApps.first { ScreenCapturer.sharedProcess($0, ids: config.targetIDs) == pid }
+        }
         s.frames_held = framesHeld?.why.rawValue
         s.frames_held_since = framesHeld?.since
         // Only on change, and the pointer only coarsely, to keep traffic low.
@@ -1233,9 +1329,10 @@ public final class ClientSession {
     /// Where ink may land: the target app's windows (the process the capture
     /// is bound to), else the frame's area. Global points.
     func inkClip(_ m: Mapping?) -> [CGRect]? {
-        if config.targetApp != nil {
-            guard let pid = capturer?.bound?.pid else { return m.map { [Self.area($0)] } ?? [] }
-            return ScreenCapturer.windowBounds(pid: pid).map { CGRect(x: $0.x, y: $0.y, width: $0.w, height: $0.h) }
+        if config.isLimited {
+            let pids = Set((capturer?.boundNow ?? []).map(\.pid))
+            guard !pids.isEmpty else { return m.map { [Self.area($0)] } ?? [] }
+            return ScreenCapturer.windowBounds(pids: pids).map { CGRect(x: $0.x, y: $0.y, width: $0.w, height: $0.h) }
         }
         return m.map { [Self.area($0)] }
     }
@@ -1342,16 +1439,27 @@ public final class ClientSession {
             return
         }
         let target = config.targetApp
+        let shared = config.isPrivate || config.targetApps.count > 1 ? limitPIDs : []
+        if config.isPrivate && shared.isEmpty {  // no app to look at: never another one's window or fields
+            done(ExecOutcome(ok: false, error: "no_target_app", via: "none"))
+            return
+        }
         let free = spec.shape == .answer && spec.nums.isEmpty && element == nil
         let center = CGPoint(x: place.rect.midX, y: place.rect.midY)
         axWork.async { [weak self] in
             // The window it sits on (it follows that window), and that app's
             // password fields: frames only, never values, never sent.
             guard let self else { return }
-            let pid = target.flatMap { Apps.find($0)?.processIdentifier } ?? element?.node.pid
+            // Several shared apps: the one it is drawn over, and the password fields of them all.
+            let under = shared.first { pid in
+                ScreenCapturer.windowBounds(pid: pid).contains { CGRect(x: $0.x, y: $0.y, width: $0.w, height: $0.h).contains(center) }
+            }
+            let pid = shared.isEmpty ? target.flatMap { Apps.find($0)?.processIdentifier } ?? element?.node.pid
+                : element?.node.pid ?? under ?? shared.first
             let found = free ? (window: nil, fields: []) : self.drawLookup(center, pid, element == nil)
             let win = found.window
-            let covers = SecureFields.covers(place, shape: spec.shape, fields: found.fields)
+            let others = free ? [] : shared.filter { $0 != pid }.flatMap { SecureFields.rects(pid: $0) }
+            let covers = SecureFields.covers(place, shape: spec.shape, fields: found.fields + others)
             DispatchQueue.main.async {
                 guard self.generation == ticket else { return }
                 if covers {
@@ -1397,7 +1505,8 @@ public final class ClientSession {
         if insertPending, case .type? = CommandParser.parse(cmd.line)?.command {
             insertPending = false
             let mode = cmd.mode.flatMap(InputMode.init(rawValue:)) ?? config.mode
-            if let refusal = Self.insertRefusal(mode: mode, targetApp: config.targetApp, targetFrontmost: targetFrontmost()) {
+            if let refusal = Self.insertRefusal(mode: mode, targetApp: SharedApps.phrase(config.targetApps) ?? (config.isPrivate ? "the apps you share" : nil),
+                                                targetFrontmost: targetFrontmost()) {
                 finish(cmd, ExecOutcome(ok: false, error: refusal, via: "none"))
                 return
             }
@@ -1477,7 +1586,7 @@ public final class ClientSession {
         }
         // Opening an app brings it forward itself; guide posts nothing.
         if case .open = command { return run() }
-        guard config.targetApp == nil, backend.mode == .drive else { return run() }
+        guard !config.isLimited, backend.mode == .drive else { return run() }
         stepBehind { [weak self] ok in
             guard let self, self.generation == ticket else { return }
             if ok { return run() }

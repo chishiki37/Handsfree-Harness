@@ -11,6 +11,7 @@ import uuid
 
 from ..commands import Command, command_element, element_name, element_role, quote
 from ..harness import Brief, Episode, SkillError, ToolError, open_harness
+from .. import shared_apps
 from ..harness import cua
 from ..harness.tools import cut, summary
 from ..harness.store import fenced
@@ -230,6 +231,7 @@ class SessionHarness:
         s = self.s
         return (
             self.hands is None
+            and not shared_apps.private(s)  # it has none of the client's checks
             and not self._hands_asked
             and s.ws is not None
             and not s.local
@@ -294,8 +296,7 @@ class SessionHarness:
 
     # --------------------------------------------------------------- planner
     def app(self) -> str | None:
-        front = self.s.state.get("frontmost_app")
-        return self.s.target_app or (front if isinstance(front, str) else None)
+        return shared_apps.in_use(self.s)
 
     async def arm(self, b, request: str) -> None:
         """Give a planning brain what is known, and its tools. A broken file

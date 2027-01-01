@@ -86,6 +86,7 @@ from ..audio.hearing import NAME, hearing, words_stay
 from ..audio.utterance import is_stop, live_switch, new_topic, unmutes
 from ..config import _is_loopback
 from ..providers._http import client, post_json, sse_json
+from ..providers.openai_compatible import THINKING_ROOM, default_effort
 from ..harness.thread import prompt as notes_prompt
 from ..providers.base import ProviderError
 from ..types import Frame, ToolSpec
@@ -106,6 +107,7 @@ FLOOR_TIMES = 1.8
 FLOOR_MAX = 0.05  # however loud the room, a voice this loud is heard
 QUIET_LOG_MS = 30_000  # with no voice for this long, the log says how loud the microphone is
 MAX_TURN_S = 30  # a turn this long is sent even without a pause
+PAUSE_MS = 1_200  # someone who goes on this soon after a turn ended was still in the same sentence
 MAX_MESSAGES = 64  # past this, the history is cut back to KEEP_MESSAGES
 KEEP_MESSAGES = 32
 # The same for size: a server without prompt caching (vLLM-Omni as deployed)
@@ -213,6 +215,10 @@ AFTER_OK = (
     f"{NOTE} The screen after your action. If the request needs more steps, call act now with all the "
     "remaining steps. If it is finished, say so in a few words."
 )
+AFTER_QUESTION = (
+    f"{NOTE} The screen after your action. The user asked a question and has had no answer yet: answer it now, "
+    "in words."
+)
 AFTER_FAILED = (
     f"{NOTE} That did not fully work: see the tool result, and the screen now. Try another way (a different "
     'target name, a keyboard shortcut, open "Name"), or tell the user in a few words what is in the way.'
@@ -289,6 +295,12 @@ _CLAIM = re.compile(
 _SOUNDS = re.compile(r"(?:(?:uh+|um+|er+|erm|hm+|mm+|mhm|mm-hmm|uh-huh|huh|oh|ah|so|well|and)[\s,.!?-]*)+", re.I)
 _QUESTION = re.compile(
     r"\?\s*$|^(?:what|why|how|who|where|when|which|is|are|does|did|can you (?:see|tell|read))\b", re.I
+)
+# A question that wants words back. "Can you open Notes?" is a request.
+_WANTS_WORDS = re.compile(
+    r"^(?:(?:and|so|but|okay|ok|hey|now|handsfree)[\s,]+)*"
+    r"(?:what|why|how|who|whose|which|when|is|are|was|were|does|do you know|did|tell me|explain)\b",
+    re.I,
 )
 # Act lines a model wrote as plain text: only the exact grammar counts.
 _PLAIN_LINE = re.compile(
@@ -452,6 +464,11 @@ class LocalOmniBackend:
         self._declined = False  # the last failure was a confirmation the user did not give
         self._said: list[str] = []  # words of a turn the user went on from
         self._said_audio = bytearray()  # and their audio (with_audio)
+        # Time by the sound itself: while a turn is transcribed, what is said next waits in line.
+        self._sound_ms = self._ended_ms = 0.0
+        self._went_on = False  # this turn began within PAUSE_MS of the one before
+        self._piece: tuple[str, dict, bytes] | None = None  # the last request: words, message, audio
+        self._unanswered = False  # "done", but the user asked a question and got no words
         self._new_count()
         # The request in progress, for `learned`: every act call and how it went.
         self._made: dict[str, tuple[list[str], bool]] = {}  # call id -> (lines, read without the model)
@@ -706,6 +723,7 @@ class LocalOmniBackend:
         chunk = resample_pcm16(pcm, rate, RATE)
         ms = len(chunk) / 2 / RATE * 1000
         loud = self._loud(chunk, ms)
+        self._sound_ms += ms
         hearing = self.hearing
         if hearing is not None:
             hearing.hear(chunk, self._level, ms)
@@ -723,6 +741,7 @@ class LocalOmniBackend:
                     await self._user_turn(said, low=True)
                 return
             self._speaking = True
+            self._went_on = self._ended_ms > 0 and self._sound_ms - self._speech_ms - self._ended_ms <= PAUSE_MS
             self._quiet_ms = 0.0
             self._turn = bytearray(b"".join(self._lead))
             self._lead.clear()
@@ -751,6 +770,7 @@ class LocalOmniBackend:
             audio = bytes(self._turn)
             self._turn_peak, self._turn_needed = self._peak, self._needed
             self._unheard_ms, self._peak = 0.0, 0.0
+            self._ended_ms = self._sound_ms
             self._reset_turn()
             if not self.muted:
                 await self._q.put(LiveEvent("activity", active=False))
@@ -837,7 +857,8 @@ class LocalOmniBackend:
             await self._q.put(LiveEvent("transcript_out", text=said))
             await self._q.put(LiveEvent("turn_complete"))
             return
-        note = AFTER_FAILED if self._failed else AFTER_OK
+        note = AFTER_FAILED if self._failed else AFTER_QUESTION if self._unanswered else AFTER_OK
+        self._unanswered = False
         if self._failed and self._declined:
             note = AFTER_DECLINED
         if self._asked:
@@ -1012,6 +1033,16 @@ class LocalOmniBackend:
             self._add({"role": "tool", "tool_call_id": call_id, "content": json.dumps({"note": why})})
         self._awaiting.clear()
 
+    def _broken_off(self, heard: str) -> tuple[str, dict, bytes] | None:
+        """The request just before, when these words go on with it: said within
+        a breath of it, and nothing of its answer was shown or done yet."""
+        piece = self._piece
+        if not self._went_on or piece is None or self._awaiting or not self._history or self._history[-1] is not piece[1]:
+            return None
+        if _NOT_SAID.fullmatch(heard) or is_stop(heard) or CORRECTION.match(heard):
+            return None
+        return piece
+
     def _finish_request(self, then: str = "") -> None:
         """Hand the request that just ended to `learned`. `then`: what the
         user said next, which is how a wrong result shows ("no, not that")."""
@@ -1057,7 +1088,7 @@ class LocalOmniBackend:
             self._history.append({"role": "assistant", "content": self._cut_text + " [interrupted]"})
         self._cut, self._cut_text = False, ""
         self._steps, self._final, self._failed, self._nudged = 0, False, False, False
-        self._asked = asked
+        self._asked, self._unanswered = asked, False
         self._deep = self._handed = False
         self._voice = self._voice_msg = None  # the last request's audio goes with it
         self._part = self._part_msg = None
@@ -1204,6 +1235,13 @@ class LocalOmniBackend:
                 if not heard:  # the wake word alone: nothing asked yet
                     await self._resume()
                     return
+        if not low and (before := self._broken_off(heard)) is not None:
+            # "How do you say take a cab", a breath, "to the office in Chinese?":
+            # the first half had gone to the model as a request of its own.
+            await self._cancel_reply()
+            self._history.pop()
+            heard, audio = f"{before[0]} {heard}", before[2] + audio
+            _log("the user went on after a pause: read as one request")
         await self._q.put(LiveEvent("transcript_in", text=heard, final=True))
         if taken is None:
             taken = await self._aside(heard)
@@ -1264,6 +1302,7 @@ class LocalOmniBackend:
                 known = "\n\n".join(x for x in (known, shown.meta["told"]) if x)
             msg = {"role": "user", "content": await self._content(text=text, known=known)}
             self._add(msg)
+            self._piece = (heard, msg, audio if self.with_audio else b"")
             if shown is not None:
                 self._part, self._part_msg = {"type": "image_url", "image_url": {"url": shown.data_url()}}, msg
             if self.with_audio and 0 < len(audio) <= VOICE_MAX_S * RATE * 2:
@@ -1475,6 +1514,9 @@ class LocalOmniBackend:
             # Live answers in a second or two: a model that would think first
             # is asked not to. The planner thinks as it likes.
             payload["chat_template_kwargs"] = dict(THINK_OFF)
+            if effort := default_effort(model):  # one that cannot be asked not to think
+                payload["reasoning_effort"] = effort
+                payload["max_tokens"] += THINKING_ROOM
         if self._tools:
             payload["tools"] = self._tools
             payload["tool_choice"] = "auto"
@@ -1692,6 +1734,11 @@ class LocalOmniBackend:
                     # nobody looked: whether it is the right one shows only now.
                     _log("done not taken: looking whether that section opened")
                     done = False
+                if done and c["name"] == "act" and _WANTS_WORDS.match(self._asked) and not spoken.strip():
+                    # "How do you say ... in Chinese?" answered by typing in a
+                    # search field and "done": the user heard nothing at all.
+                    _log("done not taken: a question, and no answer in words")
+                    self._unanswered, done = True, False
                 final = final and (done is True or str(done).lower() == "true" or c["name"] == "say")
                 # Scrolling or a key again is a way to get on (read down a
                 # page); the same click, text or page again is a loop.

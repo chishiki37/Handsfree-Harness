@@ -161,11 +161,18 @@ def _whole_name(content: list[str], c: dict) -> bool:
     return bool(have) and set(have) <= {str(t).lower() for t in content}
 
 
-def score_candidate(target_words: list[str], roles: set[str] | None, c: dict) -> float:
+def score_candidate(target_words: list[str], roles: set[str] | None, c: dict, strict: bool = False) -> float:
     cw = set(words(candidate_text(c)))
 
-    def hits(w: str) -> bool:
-        return w in cw or any(x.startswith(w) or w.startswith(x) for x in cw if len(x) > 2)
+    def hits(w: str) -> float:
+        if not strict:
+            return w in cw or any(x.startswith(w) or w.startswith(x) for x in cw if len(x) > 2)
+        if w in cw:
+            return 1.0
+        near = [min(len(x), len(w)) / max(len(x), len(w)) for x in cw if len(x) > 2 and (x.startswith(w) or w.startswith(x))]
+        # "notification" is "notifications"; "play" is not "playlist": the
+        # Play button was asked for, and "Save to playlist" was clicked.
+        return 0.0 if not near else 1.0 if len(w) > 4 or max(near) > 0.6 else 0.15
 
     if not target_words:
         s = 0.6 if roles else 0.0
@@ -173,7 +180,7 @@ def score_candidate(target_words: list[str], roles: set[str] | None, c: dict) ->
         named = [w for w in target_words if w not in KIND_WORDS]
         if named and not any(hits(w) for w in named):
             return 0.0  # only the kind of thing matched, not its name
-        s = sum(1 for w in target_words if hits(w)) / len(target_words)
+        s = sum(hits(w) for w in target_words) / len(target_words)
     role = c.get("role", "")
     if roles:
         s = s + 0.3 if role in roles else s * 0.5
@@ -186,8 +193,9 @@ def score_candidate(target_words: list[str], roles: set[str] | None, c: dict) ->
     return min(s, 1.0)
 
 
-def match_ax(target: str, candidates: list[dict], threshold: float = 0.5) -> tuple[dict, float] | None:
-    """Best AX candidate for a description, with ordinals ("second result")."""
+def match_ax(target: str, candidates: list[dict], threshold: float = 0.5, *, strict: bool = False) -> tuple[dict, float] | None:
+    """Best AX candidate for a description, with ordinals ("second result").
+    `strict`: the first letters of a word are not the word (full-duplex Live)."""
     toks = words(target)
     ordinal = next((ORDINALS[t] for t in toks if t in ORDINALS), None)
     roles: set[str] | None = None
@@ -195,7 +203,7 @@ def match_ax(target: str, candidates: list[dict], threshold: float = 0.5) -> tup
         if t in ROLE_WORDS:
             roles = (roles or set()) | ROLE_WORDS[t]
     content = [t for t in toks if t not in STOP and t not in ORDINALS and t not in ROLE_WORDS]
-    scored = [(score_candidate(content, roles, c), c) for c in candidates]
+    scored = [(score_candidate(content, roles, c, strict), c) for c in candidates]
     scored = [(s, c) for s, c in scored if s > 0]
     if "tab" not in toks and "tabs" not in toks:
         # A browser's tab is named after its page ("Fireship - YouTube"), so
@@ -343,11 +351,11 @@ class ProviderGrounder:
     Studio) through `openai-compatible:` / `lmstudio:` specs.
     """
 
-    def __init__(self, spec: str, config):
+    def __init__(self, spec: str, config, provider=None):
         from ..providers import get_provider
 
         self.spec = spec
-        self.provider = get_provider(spec, config)
+        self.provider = provider or get_provider(spec, config)
         self.name = spec
         self.calls = 0
         self.input_tokens = 0
@@ -356,6 +364,8 @@ class ProviderGrounder:
     async def locate(self, target: str, frame: Frame) -> tuple[int, int] | None:
         from ..commands import GRID, NORM1000, coordinate_space, grid_to_frame
 
+        if callable(known := getattr(self.provider, "resolve_model", None)):
+            await known()  # "auto": which model answers decides how it writes a place
         grid = coordinate_space(self.provider) == NORM1000  # e.g. Gemini models point on a 0-1000 grid
         units = (
             f"on a 0-{GRID} grid (0 0 top-left, {GRID} {GRID} bottom-right)"
@@ -424,6 +434,7 @@ class Resolver:
         elements: ElementStore | None = None,
         ring: FrameRing | None = None,
     ):
+        self.strict = False  # set for full-duplex Live: match_ax
         self.ax_query = ax_query
         self.elements = elements
         self.ring = ring  # a changed frame wakes a pending AX retry
@@ -480,7 +491,7 @@ class Resolver:
     async def _matching_table(self, target: str, previous: ElementTable | None) -> None:
         while True:
             previous = await self.elements.next_table(previous)
-            if match_ax(target, list(previous.elements.values())):
+            if match_ax(target, list(previous.elements.values()), strict=self.strict):
                 return
 
     async def _wait_for_retry(self, target: str, previous: ElementTable | None, delay: float, seq: int) -> None:
@@ -544,10 +555,10 @@ class Resolver:
             cands = await self.ax_query()
             if cands is None:  # client cannot answer AX queries
                 break
-            m = match_ax(target, cands)
+            m = match_ax(target, cands, strict=self.strict)
             if (m is None or m[1] < 0.95) and (name := without_place(target)) != target:
                 # The name decides before the place does: "Chat under Activity" is not Activity.
-                m = match_ax(name, cands) or m
+                m = match_ax(name, cands, strict=self.strict) or m
             if m:
                 c, s = m
                 twins = same_named(target, c, cands)

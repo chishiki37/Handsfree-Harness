@@ -942,3 +942,69 @@ def test_a_target_that_is_not_found_comes_back_with_the_names_that_are_there(mon
     assert out["ok"] is False and out["error"].startswith("could not find 'browser window' on screen")
     assert 'button "Search"' in out["error"] and 'textfield "Search"' in out["error"]
     assert "Cheap flights" not in out["error"]  # controls, not the page's text
+
+
+# ------------------------------------------------- "i asked it a question ... i didn't get a response" (1 Jan 2027)
+def test_a_question_with_a_breath_in_it_is_one_request_when_the_rest_waited_for_the_transcriber(monkeypatch):
+    """ "How do you say take a cab" / "to the office in Chinese?": what was said
+    while the first half was transcribed is heard after it, all at once. The
+    model got two requests and answered neither."""
+
+    async def run(pause):
+        b, chat = backend(
+            monkeypatch, said("Da che."), said("Da che."), heard=["How do you say take a cab", "to the office in Chinese?"]
+        )
+        b._shown = True  # the reply before this one was shown
+        await b.send_audio(tone(0.5) + silence(0.02), 24000)
+        for _ in range(30):
+            await b.send_audio(silence(0.02), 24000)
+        for _ in range(int(pause / 0.02)):
+            await b.send_audio(silence(0.02), 24000)
+        for _ in range(30):
+            await b.send_audio(tone(0.02), 24000)
+        for _ in range(30):
+            await b.send_audio(silence(0.02), 24000)
+        await settle(b)
+        return b, chat.payloads, drain(b)
+
+    b, payloads, events = asyncio.run(run(0.2))
+    asked = [text_of(m) for m in payloads[-1]["messages"] if m["role"] == "user"]
+    assert len(asked) == 1 and asked[0].startswith("How do you say take a cab to the office in Chinese?")
+    assert b._asked == "How do you say take a cab to the office in Chinese?"
+    assert [e.text for e in events if e.kind == "transcript_in"][-1] == b._asked
+
+    b, payloads, events = asyncio.run(run(2.5))  # two things, said one after the other
+    assert b._asked == "to the office in Chinese?"
+
+
+@pytest.mark.parametrize("second", ["stop", "Thank you.", "no, the other one"])
+def test_what_does_not_go_on_with_the_sentence_is_not_joined_to_it(monkeypatch, second):
+    async def run():
+        b, chat = backend(monkeypatch, said("One."), said("Two."), heard=["What is this window", second])
+        chat.gate = asyncio.Event()
+        await speak(b)
+        await speak(b)
+        chat.gate.set()
+        await settle(b)
+        return b
+
+    assert "What is this window" not in asyncio.run(run())._asked or second == "Thank you."
+
+
+def test_a_question_is_not_done_before_it_has_an_answer_in_words(monkeypatch):
+    """Typing "taxi" into a search field and calling that done: nothing was said."""
+
+    async def run(words, *more):
+        b, chat = backend(monkeypatch, act(['type "taxi"'], done=True), *more, heard=[words])
+        await speak(b)
+        await settle(b)
+        call = [e for e in drain(b) if e.kind == "tool_call"][0]
+        await b.send_tool_result(call.call_id, "act", {"ok": True, "done": ['type "taxi" (ok)']})
+        await settle(b)
+        return chat.payloads, "".join(e.text for e in drain(b) if e.kind == "transcript_out")
+
+    payloads, out = asyncio.run(run("How do you say taxi in Chinese?", said("Chuzuche.")))
+    assert len(payloads) == 2 and out == "Chuzuche."
+    assert "answer it now" in text_of(payloads[1]["messages"][-1])
+    payloads, out = asyncio.run(run("Can you type taxi in the search field?"))
+    assert len(payloads) == 1 and out == ""  # a request: done is done

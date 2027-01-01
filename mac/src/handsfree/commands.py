@@ -120,6 +120,7 @@ STRING_VERBS = {"type", "say", "done", "note", "point", "open"}
 MAX_WAIT_MS = 10_000
 MIN_COPY_PX = 8  # copy X Y W H: smaller than this is a slip, not a picture
 MAX_TYPE_CHARS = 2_000
+MAX_TYPE_LINES = 8  # a longer text is typed in up to this many pieces
 MAX_POINT_CHARS = 200
 MAX_OPEN_CHARS = 200
 MAX_LABEL_CHARS = 120
@@ -674,6 +675,8 @@ class LineParser:
     prose: list[str] = field(default_factory=list)
     space: str = PIXELS
     elements: Any = None  # the element table shown to the model this turn
+    in_pieces: bool = False  # type a text that is too long for one line in several
+    glued: bool = False  # read a command that is stuck to the end of a sentence (_run_on)
 
     def __post_init__(self) -> None:
         if self.space not in COORDINATE_SPACES:
@@ -711,18 +714,92 @@ class LineParser:
                 p = grid_to_frame(p, self.width, self.height)
         else:
             p = parse_line(line, width=self.width, height=self.height, index=self.count, elements=self.elements)
+        if self.in_pieces and isinstance(p, Rejected) and p.reason.startswith("type text longer") and (texts := _in_pieces(stripped)):
+            # A summary for a document: refused, the job ended with an empty page (31 December 2026).
+            return [c for text in texts for c in self._line(f"type {quote(text)}")]
         if p is None:
             if stripped:
+                if self.glued and (split := _run_on(stripped)) is not None:
+                    before = self.count
+                    ran = self._line(split[1])
+                    if ran and isinstance(ran[0], Command):
+                        self.prose.append(split[0])
+                        return ran
+                    self.count = before
                 self.prose.append(stripped)
             return []
         self.count += 1
         return [p]
 
 
+def _in_pieces(line: str) -> list[str]:
+    """The text of a `type` line that is too long for one, in pieces that are
+    typed one after the other. Never cut in a word, and no piece but the last
+    ends in a new line, which could send it."""
+    m = re.match(r"\W*type\s+(?=[\"'\u201c])", line, re.I)
+    if m is None:
+        return []
+    rest, out = _unquote(line[m.end() :].translate(_SMART)), []
+    if len(rest) > MAX_TYPE_LINES * MAX_TYPE_CHARS:
+        return []
+    size = MAX_TYPE_CHARS - 200
+    while len(rest) > size:
+        at = max(rest.rfind("\n", 1, size), rest.rfind(" ", 1, size))
+        while at > 1 and rest[at - 1] == "\n":
+            at -= 1
+        if at < size // 2:
+            at = size
+        out.append(rest[:at])
+        rest = rest[at:]
+    return [*out, rest]
+
+
+# "...across all six dimensions.open \"Chrome\"": no space after the full stop.
+_GLUED = re.compile(r"(?<=[a-z0-9)\"'][.!?:\u2026])(?=([a-z_]+)(?:\s+[\"#@\d-]|\s+[^\s.]+$|$))")
+
+
+def _run_on(line: str) -> tuple[str, str] | None:
+    """(sentence, command) for a sentence with a command stuck to its end.
+    Muse Glimmer writes a sentence of its own before its answer, and its server
+    joins the two with nothing between them: every line it planned read as
+    prose, and a job went round for 17 turns with nothing done (30 December
+    2026). Only without a space: a sentence about a command has one."""
+    for m in _GLUED.finditer(line):
+        word = line[m.start() :].split(None, 1)[1:]  # bare words only name keys: `press cmd+t`, not `open it`
+        if word and word[0][0].isalpha() and m.group(1) not in ("press", "hold", "release"):
+            continue
+        if m.group(1) in VERBS and " " in line[: m.start()]:
+            return line[: m.start()], line[m.start() :]
+    return None
+
+
+_NEXT_COMMAND = re.compile(r'\s+(?=(?:(?:click|double|scroll|type|press|wait|open|say|note)\s+["@#\w]|done(?:\s+"|$)))')
+_WHOLE = re.compile(
+    r"""(?:type|say|note|open)\s+(?:\#\d+\s+)?"(?:[^"\\]|\\.)*"        # one text, in quotes
+    |(?:press|hold|release)\s+[^\s"]+|wait\s+\d+
+    |(?:click|double|scroll)\s+(?:@"[^"]*"|@?[\w#]+(?:\s+-?\d+)*)(?:\s+(?:left|right|-?\d+))*""",
+    re.X,
+)
+
+
+def split_commands(line: str) -> list[str]:
+    """`click @"message" type "hello" press enter` is three lines. As one,
+    it was refused, or typed the words "press enter" into the message (30
+    December 2026). Split only between whole commands, never inside a text."""
+    out, rest = [], line.strip()
+    while m := _WHOLE.match(rest):
+        after = _NEXT_COMMAND.match(rest, m.end())
+        if after is None:
+            break
+        out.append(rest[: m.end()])
+        rest = rest[after.end() :]
+    return [*out, rest]
+
+
 def parse_all(
-    text: str, *, width: int | None = None, height: int | None = None, space: str = PIXELS, elements=None
+    text: str, *, width: int | None = None, height: int | None = None, space: str = PIXELS, elements=None, glued: bool = False
 ) -> list[Parsed]:
-    p = LineParser(width=width, height=height, space=space, elements=elements)
+    p = LineParser(width=width, height=height, space=space, elements=elements, glued=glued)
     return p.feed(text) + p.flush()
 
 
@@ -744,5 +821,10 @@ def model_space(model: str) -> str:
     # holo-3.1) point on a 0-1000 grid. Qwen2.5-VL uses pixels.
     name = model.rsplit("/", 1)[-1]
     if re.match(r"(?:qwen3-vl|qwen3\.5|holo-?3(?:\.\d+)?)(?:$|[:-])", name):
+        return NORM1000
+    # Muse Glimmer (Meta): trained and measured on a 0-1000 grid (arXiv 2610.24628,
+    # appendix A; dev.meta.ai/docs/computer-use), so it is asked for that.
+    # People serve it under short names too ("glimmer_1_5").
+    if "glimmer" in name:
         return NORM1000
     return NORM1000 if "gemini" in model else PIXELS

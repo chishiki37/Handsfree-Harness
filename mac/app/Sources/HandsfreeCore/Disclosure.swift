@@ -292,7 +292,7 @@ public enum Disclosure {
         guard let recipient else {
             return "Notes for one app stay on this Mac: the model you picked runs here."
         }
-        return "Notes for one app go to \(recipient) with requests while that app is the one Handsfree works in or the one in front."
+        return "Notes for one app go to \(recipient) with requests while that app is the one Handsfree works in, the one in front, or one you share in Private mode."
     }
 
     /// Memory (Settings > Privacy), when the model is remote.
@@ -358,7 +358,7 @@ public enum Disclosure {
     }
 
     /// The line under it, next to the Private mode link.
-    public static let privateModeHint = "Private mode sends only the windows of one app you pick."
+    public static let privateModeHint = "Private mode sends only the windows of the apps you pick."
 
     /// The menu-bar line. While Handsfree works on something (a task, push to
     /// talk, Live): "Screen → OpenAI", "Safari → OpenAI, Google". While idle

@@ -438,7 +438,8 @@ fn live_hears_answers_mutes_and_ends() {
     });
     assert_eq!(
         r.w.borrow().said,
-        ["I will read replies out loud.", "Open the Format menu."]
+        ["Open the Format menu."],
+        "turning it on says nothing"
     );
     r.go(json!({"do": "toggle_mute"}));
     r.until("muted", |s, _| s.live.muted);

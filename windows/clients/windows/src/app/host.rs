@@ -156,7 +156,7 @@ struct Host {
     ending: bool,
 }
 
-const NAMES: [&str; 8] = ["talk", "open", "live", "mute", "fresh", "aloud", "stop", "part"];
+const NAMES: [&str; 9] = ["talk", "open", "live", "mute", "fresh", "aloud", "stop", "part", "hush"];
 
 fn wide<const N: usize>(text: &str) -> [u16; N] {
     let mut out = [0; N];
@@ -1424,6 +1424,7 @@ impl Host {
                 let on = self.state.settings.as_ref().is_some_and(|s| s.aloud);
                 self.send(json!({"do": "set", "to": {"aloud": !on}}));
             }
+            Some(&"hush") => self.send(json!({"do": "hush"})),
             Some(&"stop") => {
                 self.send(json!({"do": "stop"}));
                 crate::win::ask::close();

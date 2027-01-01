@@ -23,6 +23,7 @@ from pathlib import Path
 from websockets.asyncio.server import serve as listen
 from websockets.exceptions import ConnectionClosed, InvalidMessage, InvalidUpgrade
 
+from ..shared_apps import NoSharedApp
 from .dispatch import DryRunOnly, MissingKey
 from .harness import Keeper
 from .session import Session
@@ -155,6 +156,8 @@ class Hub:
             async for msg in ws:
                 try:
                     await s.receive(msg)
+                except NoSharedApp as exc:
+                    await s.emit("error", code="no_shared_app", message=str(exc))
                 except DryRunOnly as exc:
                     await s.emit("error", code="dry_run_only", message=str(exc))
                 except MissingKey as exc:

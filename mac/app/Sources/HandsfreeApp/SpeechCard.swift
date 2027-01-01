@@ -68,7 +68,7 @@ struct SpeechCard: View {
             }
             if let why = state.speechTrouble { Note(why, color: P.cutaway) }
             if let why = lists.trouble[service.id], state.speechTrouble == nil { Note(why, color: P.holdText) }
-            Note("Hold the talk keys or press Esc to stop a reply. A realtime Live model (Google, OpenAI) speaks with its own voice. It is silent while a meeting is written down.")
+            Note((state.companion.hush.map { "Press \($0.display), hold" } ?? "Hold") + " the talk keys or press Esc to stop a reply. A realtime Live model (Google, OpenAI) speaks with its own voice. It is silent while a meeting is written down.")
         }
         .onAppear { list() }
         .onChange(of: lists.voices[service.id]) { settle() }

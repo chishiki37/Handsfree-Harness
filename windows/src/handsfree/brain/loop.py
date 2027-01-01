@@ -13,9 +13,10 @@ import asyncio
 import re
 import sys
 import time
+from difflib import SequenceMatcher
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field, replace
-from typing import Callable, TextIO, Protocol
+from typing import Awaitable, Callable, TextIO, Protocol
 
 from ..console import pad, truncate
 from ..act.events import HeldState, OSEvent
@@ -24,6 +25,7 @@ from ..act.focus import FrontApp, bring_to_front
 from ..act.mapping import Mapping
 from ..clock import ActionTiming, SessionClock
 from .. import draw
+from ..config import NO_TURN_LIMIT
 from ..commands import (
     GUIDE_VERBS,
     HARNESS_VERBS,
@@ -45,6 +47,7 @@ from ..decide import base as dq
 from ..decide.base import Decider
 from ..open_links import SCHEME
 from ..providers.base import Message, Provider, ProviderError, blip_delay, next_step, unreadable_reply
+from ..providers.openai_compatible import LINES_TOOL
 from ..redact import error_text
 from ..safety.gate import (
     AX_FOCUS_FAILED,
@@ -62,6 +65,7 @@ from ..telemetry import Telemetry
 from ..types import Frame
 from ..platforms import resolve_platform
 from .prompt import build_context, system_prompt
+from .still import Watcher
 from .stream_guard import StreamGuard
 
 DEICTIC = re.compile(r"\b(this|that|these|those|here|there|it)\b", re.I)
@@ -108,6 +112,23 @@ DONE_TRIES = 4
 # cannot change and more turns only repeat the refusal.
 REFUSED_TURNS_LIMIT = 3
 REFUSED_STUCK = "every line was refused"
+# Turns in a row that only had sentences in them before a run stops as stuck.
+WORDS_TURNS_LIMIT = 8
+# How long a job that was handed over waits for an answer to what it sent.
+ANSWER_MAX_S, ANSWER_BEGINS_S, ANSWER_STILL_S = 30.0, 6.0, 4.0
+ANSWER_THINKS_S = 15.0  # nothing new, but something small moves: it may be thinking
+ANSWER_LOOK_S = 0.7
+ANSWERED_S = 8.0  # the screen moved for this long after a message: it was answered
+WAIT_TURNS = 40
+SCROLL_TURNS = 5  # turns in a row that only scroll before the model is told to go on
+SMALL_CHANGE_PX = 600
+# A job that was handed over goes on for as long as it gets somewhere
+# (`renew_turns` turns without that end it), and this many turns at most.
+MOST_TURNS = 400
+# A new line of these got the job no further by itself: they look, or go somewhere.
+NO_STEP = frozenset({"open", "scroll", "wait", "move", "inspect", "say", "done", "task"})
+_WEB = re.compile(r"[a-z][a-z0-9+.-]*:", re.I)
+WORDS_STUCK = "the model wrote sentences and no commands"
 # Told after an app opened in Background mode (the client said `open: app`).
 BACKGROUND_OPENED = (
     "{line} ran. In Background mode the app opens but stays behind the window in front, so the screenshot "
@@ -340,6 +361,7 @@ class RunResult:
     # call itself failed (bad key, rate limit, network, a reply that could not
     # be read); "" for any other failure.
     failed_model: str = ""
+    renewed: bool = False  # it ended because it got no further, not at a number of turns
 
 
 class Printer:
@@ -475,6 +497,28 @@ class Brain:
         self.feedback: list[str] = []
         self.transcript: list[str] = []
         self.hints: list[str] = []
+        # A Live model handed the job over (LiveAgent.tool_task): nobody reads
+        # along, so words alone neither end the job nor count as work.
+        self.handed_over: str | bool = False  # what it was told with the job
+        self.sent_texts: list[str] = []  # the messages of this job that brought an answer
+        self._typed_text = ""
+        self._turn_no = 0
+        self._awaits, self._waited, self._wait_turns = False, 0.0, 0  # for an answer to the last message
+        self.on_wait: Callable[[float], Awaitable[None]] | None = None  # told how long it has waited
+        self._scrolls = 0  # turns in a row that only scrolled
+        self.renew_turns = 0  # turns without a step forward that end the job (0: max_turns ends it)
+        self._ran_before: set[str] = set()  # every line that ran, to know a new one
+        self._read_here = False  # something was read in the app in front, and no note was made of it
+        self._noted: set[str] = set()
+        self._asked_note: set[str] = set()  # apps it was asked to make a note of before it left them
+        self._hops: list[str] = []  # apps opened one after the other with nothing done in between
+        self._cut_why = ""  # why the last turn was cut short
+        self._told_to_begin = 0
+        self._look_after = ""  # the line whose result must be seen before any other line runs
+        self._sent = False  # it sent something that may be answered
+        self.on_sent: Callable[[], Awaitable[None]] | None = None  # told when it waits for an answer
+        self._wordy = 0  # turns in a row with sentences and no command line
+        self._began = False  # an acting line ran
         # Hints that go to the model but stay out of run logs (the user's memory).
         self.private_hints: list[str] = []
         self.timings: list[ActionTiming] = []
@@ -583,6 +627,7 @@ class Brain:
                 self._target_pending = False
                 self._refocus_target = None
                 self._log("refocus", line="", result="pending_cleared", reason=reason)
+        self._cut_why = reason
         self.interrupted.set()
         self._log("interrupt", reason=reason)
 
@@ -1531,6 +1576,7 @@ class Brain:
             self._last_dispatch_client_t = res.posted_client_t
             if res.error is None:
                 self._last_mutating_cmd, self._changes_at_mutation = cmd, changes0
+                self._began = True
                 self._seq_at_mutation = seq0
                 self._last_posted_client_t = res.posted_client_t
         status = "ok" if res.error is None else f"error: {res.error}"
@@ -1539,6 +1585,8 @@ class Brain:
         if verdict.action == "confirm":
             status += ", would ask user" if self.cfg.dry_run else ""
         self.confirmed.append(f"{cmd.as_written} ({status})")
+        if res.error is not None:
+            self.print(f"  did not run: {cmd.raw} ({res.error})")
         self._report(cmd, res.events, verdict, timing)
         if cmd.verb == "note" and res.error is None:
             self.tasks.note_for(note_task_id, cmd.args["text"])
@@ -1826,7 +1874,7 @@ class Brain:
             task=self.task,
             frame=frame,
             turn=turn,
-            max_turns=self.cfg.max_turns,
+            max_turns=NO_TURN_LIMIT if self.renew_turns else self.cfg.max_turns,
             held=self.executor.held.describe(),
             confirmed=self.confirmed,
             feedback=self.feedback,
@@ -1841,6 +1889,8 @@ class Brain:
             elements_truncated=bool(table and table.truncated),
             guide=self.cfg.guide,
             app_notes=self.app_notes.for_app(self.notes_app()) if self.app_notes else None,
+            sent=self.sent_texts,
+            fold=bool(self.handed_over),
         )
         context = build_context(**parts)
         # Private hints (the user's memory) and per-app notes reach the model but never the run log.
@@ -1876,7 +1926,16 @@ class Brain:
             elements=len(table) if table else 0,
         )
 
-        parser = LineParser(width=frame.width, height=frame.height, space=self.space, elements=table if table else None)
+        # A model that acts only through a tool gets one that takes these lines.
+        by_tool = {"tools": (LINES_TOOL,)} if getattr(self.provider, "acts_by_tool", False) is True else {}
+        parser = LineParser(
+            width=frame.width,
+            height=frame.height,
+            space=self.space,
+            elements=table if table else None,
+            in_pieces=bool(self.handed_over),
+            glued=bool(self.handed_over or by_tool),
+        )
         queue: asyncio.Queue = asyncio.Queue()
         n_cmds = 0
         watchers: list[asyncio.Task] = []
@@ -1905,7 +1964,7 @@ class Brain:
         replan = self.cfg.replan_check if self.cfg.replan_check is not None else not self.cfg.dry_run
         if replan and not self.cfg.guide:
             replan_task = asyncio.create_task(self._replan_watch(request_t))
-        stream = self.provider.stream(messages, images=images, max_tokens=self.cfg.max_tokens)
+        stream = self.provider.stream(messages, images=images, max_tokens=self.cfg.max_tokens, **by_tool)
         line_start: float | None = None
         stopped = False
         text_parts: list[str] = []
@@ -1918,9 +1977,12 @@ class Brain:
         # skipped like lines after `done`; the turn goes on.
         rejected = False
         skipped: list[str] = []
+        unseen: list[str] = []
+        typed = waited = False
+        self._look_after, self._sent = "", False
 
         def handle(parsed: list, now: float, ls: float | None) -> None:
-            nonlocal n_cmds, done_queued, rejected
+            nonlocal n_cmds, done_queued, rejected, typed, waited
             pt = getattr(self.provider, "timing", None)
             headers_t = _mono_to_session(self.clock, getattr(pt, "headers_at", None))
             for p in parsed:
@@ -1933,6 +1995,32 @@ class Brain:
                     self.print(f"skipped after a rejected line: {p.raw}")
                     self._log("after_rejected", turn=turn, raw=p.raw)
                     skipped.append(p.raw)
+                    continue
+                if self._look_after and self._sent and not waited and self._more_text(p):
+                    self._look_after, self._sent, typed = "", False, True
+                if isinstance(p, Command) and p.verb == "type" and self.handed_over and self._said_before(p.args["text"]):
+                    self.print(f"not sent twice: {p.raw}")
+                    self.feedback.append(
+                        f"You sent {p.args['text'][:120]!r} before in this job, and it was answered: it was not typed again. "
+                        "Use what you noted of the answer. Ask something new, or go on with what comes next."
+                    )
+                    self._look_after = self._look_after or p.raw
+                    n_cmds = max(n_cmds, 1)
+                    continue
+                if self._look_after and self._opens_page(p) and self._look_after.startswith("open "):
+                    self._look_after = ""  # a browser, and the page to open in it: nothing to look at in between
+                waited = waited or isinstance(p, Command) and p.verb == "wait"
+                if self._look_after and p.raw.split(None, 1)[:1] == ["wait"] and unseen:
+                    continue  # it belongs to a line that did not run
+                if self._look_after and p.raw.split(None, 1)[:1] != ["wait"]:
+                    self.print(f"not run before a look at the screen: {p.raw}")
+                    unseen.append(p.raw)
+                    continue
+                if isinstance(p, Command) and self.handed_over and (why := self._goes_round(p)):
+                    self.print(f"not left yet: {p.raw}")
+                    self.feedback.append(why)
+                    rejected = True  # and what comes after it was written for the other app
+                    n_cmds = max(n_cmds, 1)
                     continue
                 if isinstance(p, Rejected):
                     self.print(f"rejected: {p.raw!r} ({p.reason})")
@@ -1960,6 +2048,12 @@ class Brain:
                 queue.put_nowait((p, t, assessment, plan))
                 if p.verb == "done":
                     done_queued = True
+                if self.handed_over and not self.cfg.guide:
+                    if p.verb == "type":
+                        self._typed_text, waited = p.args["text"], False
+                    typed, sent = self._blind_after(p, typed)
+                    if sent is not None:
+                        self._look_after, self._sent = p.raw, sent
 
         guard = StreamGuard()
         try:
@@ -2059,6 +2153,19 @@ class Brain:
             reordered_chunks=guard.reordered,
             restarts=guard.restarts,
         )
+        if unseen:
+            shown = "; ".join(repr(raw[:60]) for raw in unseen[:4]) + ("; ..." if len(unseen) > 4 else "")
+            self.feedback.append(
+                f"Your lines ran up to `{self._look_after[:60]}`. The {len(unseen)} after it did not run ({shown}), because "
+                "you had not seen what came of it. Look at the new screenshot now."
+                + (
+                    " If an answer is still being written, send only: wait 3000. If it is there, read it (scroll if it goes "
+                    'on), keep what it says with note "...", and only then write the next message, made from that answer, or '
+                    "done with what you found out."
+                    if self._sent
+                    else ""
+                )
+            )
         if skipped:
             shown = "; ".join(repr(raw[:80]) for raw in skipped[:5]) + ("; ..." if len(skipped) > 5 else "")
             self.feedback.append(
@@ -2067,12 +2174,194 @@ class Brain:
             )
         if n_cmds == 0 and not cut and not skipped:
             self.feedback.append("Your last reply had no valid command lines. Reply with commands only.")
-            if parser.prose:
+            if parser.prose and not (self.handed_over or by_tool):
                 self.print(f"model prose (ignored): {parser.prose[-1][:160]!r}")
+            elif parser.prose:
+                self._wordy += 1
+                self.feedback[-1] = (
+                    f"Your last reply had no valid command lines. It was only a sentence, and nothing ran: {parser.prose[-1][:160]!r}. "
+                    + (
+                        'Call the tool `run` now, with the next command lines in `lines`, for example: open "Safari"'
+                        if by_tool
+                        else "Reply with commands only: begin with the command itself, on a line of its own, for "
+                        'example: open "Safari"'
+                    )
+                )
+                if shape := getattr(self.provider, "reply_shape", ""):
+                    self.print(f"that reply: {shape}")
+                self.print(f"model prose (ignored): {parser.prose[-1][:160]!r}")
+        elif n_cmds:
+            self._wordy = 0
         # App-response watchers keep running into the next turn: they only
         # fill in clocks, and the loop waits for the screen to react itself.
         # The dispatcher may have stopped after the provider's last chunk.
         return n_cmds, stopped or self.killswitch.stopped
+
+    @staticmethod
+    def _blind_after(cmd: Command, typed: bool) -> tuple[bool, bool | None]:
+        """(text typed and not sent yet, None or whether `cmd` sent it): after an
+        app is opened, or Return on what was typed, nothing more is known about
+        the screen. Muse wrote a whole conversation in one reply: five questions
+        three seconds apart, and "done", with no answer read (30 December 2026)."""
+        if cmd.verb == "open":
+            return False, False
+        if cmd.verb in ("type", "el_type"):
+            return True, True if str(cmd.args.get("text", "")).endswith("\n") else None
+        if cmd.verb == "press" and "return" in cmd.args.get("keys", ()):
+            return False, typed or None
+        return typed, None
+
+    @staticmethod
+    def _more_text(p) -> bool:
+        """The line right after Return: more typing (a text of several lines, a
+        list on a board), not a next message, before which it would wait."""
+        return isinstance(p, Command) and (
+            p.verb in ("type", "el_type") or p.verb == "press" and "return" in p.args.get("keys", ())
+        )
+
+    @staticmethod
+    def _opens_page(p) -> bool:
+        return isinstance(p, Command) and p.verb == "open" and bool(_WEB.match(p.args["text"].strip()))
+
+    def _goes_round(self, cmd: Command) -> str:
+        """Why this line has to wait: it leaves an app that it read something
+        in without a note, or goes back and forth. A planner remembers its
+        notes and nothing else of earlier screens: it read ChatGPT's answer,
+        opened Chrome, no longer knew what to write there, went back, and did
+        that nine times (31 December 2026)."""
+        if cmd.verb == "note":
+            text = " ".join(cmd.args["text"].lower().split())
+            if text not in self._noted:
+                self._noted.add(text)
+                self._read_here = False
+                self._hops = []
+            return ""
+        if cmd.verb != "open":
+            return ""
+        to = cmd.args["text"].strip()
+        here = self.frontmost_app() or ""
+        page = self._opens_page(cmd)
+        if self._read_here and here and (page or not same_app(to, here)) and here.lower() not in self._asked_note:
+            self._asked_note.add(here.lower())
+            return (
+                f"You are leaving {here}, and you will not remember what you read there: only notes stay. First write "
+                'note "..." with everything the next step needs (facts, names, figures, up to ten sentences), and then '
+                f"{cmd.as_written} again."
+            )
+        if page:
+            self._hops = []
+            return ""
+        alike = lambda a, b: a.lower() in b.lower() or b.lower() in a.lower()  # noqa: E731
+        if any(alike(to, h) for h in self._hops) and not alike(to, self._hops[-1]):
+            return (
+                f"You went from app to app ({', '.join([*self._hops, to][-4:])}) and did nothing in any of them, so "
+                f"{cmd.as_written} was not run. The app in the picture is {here or self._hops[-1]}. Do the next step there now, or "
+                'write note "..." with what you need from it before you leave it. For a web page, open its address directly.'
+            )
+        self._hops = [*self._hops, to][-6:]
+        return ""
+
+    def _got_further(self) -> bool:
+        """This turn did something it had not done before: a click somewhere
+        new, new text, a new note."""
+        further = False
+        for t in self.timings:
+            if t.turn != self._turn_no or t.extra.get("error") or t.extra.get("skipped") or t.extra.get("verdict") == "deny":
+                continue
+            verb = t.command.split(None, 1)[0]
+            if verb not in NO_STEP and t.command not in self._ran_before:
+                further = True
+            if verb not in NO_STEP and verb != "note":
+                self._hops = []
+            self._ran_before.add(t.command)
+        return further
+
+    def _said_before(self, text: str) -> bool:
+        said = " ".join(text.lower().split())
+        return len(said) >= 25 and any(
+            SequenceMatcher(None, said, " ".join(t.lower().split())).ratio() > 0.85 for t in self.sent_texts
+        )
+
+    def _after_scroll(self, seq: int) -> None:
+        """A turn that only scrolled: say so when the page did not move, and
+        when it has gone on for long. 60 presses of Page Down at the end of an
+        answer looked to the model like reading."""
+        verbs = {t.command.split(None, 1)[0] for t in self.timings if t.turn == self._turn_no}
+        keys = " ".join(t.command for t in self.timings if t.turn == self._turn_no and t.command.startswith("press"))
+        only = verbs & {"scroll", "press"} and verbs <= {"scroll", "press", "wait", "click", "move", "inspect"}
+        if not only or keys and not re.fullmatch(r"(?:press (?:pagedown|pageup|down|up|space|end|home|cmd\+(?:down|up))\s*)+", keys):
+            if verbs - {"wait", "inspect"}:
+                self._scrolls = 0
+            return
+        self._scrolls += 1
+        moved = any(f.seq > seq and f.changed and not self._small(f) for f in self.ring.latest(8))
+        self._read_here = self._read_here or moved
+        if not moved:
+            self.feedback.append(
+                "The page did not move: you are at its end, or the keys do not reach it. Do not scroll that way again. Read "
+                'what is on the screen, keep it with note "...", and go on with the next step.'
+            )
+        elif self._scrolls >= SCROLL_TURNS:
+            self.feedback.append(
+                f"You have only scrolled for {self._scrolls} turns. Keep what you have read with note \"...\" now, and go on "
+                "with the next step."
+            )
+
+    @staticmethod
+    def _small(f: Frame) -> bool:
+        rect = f.meta.get("changed_rect")
+        return isinstance(rect, list) and len(rect) == 4 and rect[2] * rect[3] <= SMALL_CHANGE_PX
+
+    async def _answer_ends(self) -> None:
+        """After a message was sent in a job that was handed over: until what
+        is written on the screen has stopped growing, and ANSWER_MAX_S at most.
+        Then the model looks for itself, and may write `wait` for more."""
+        clock = asyncio.get_running_loop().time
+        began = still = clock()
+        watcher, moved, seen = Watcher(), False, -1
+        while clock() - began < ANSWER_MAX_S and not self._stopping():
+            frame = self.ring.newest()
+            if frame is not None and frame.seq != seen:
+                seen = frame.seq
+                if await asyncio.to_thread(watcher.look, frame.jpeg):
+                    moved, still = True, clock()
+            # Still, but for a small thing that keeps moving: "Thinking ...".
+            enough = ANSWER_STILL_S if moved else ANSWER_BEGINS_S
+            if clock() - still >= enough and not (watcher.animated and clock() - still < ANSWER_THINKS_S):
+                break
+            await asyncio.sleep(ANSWER_LOOK_S)
+        took = clock() - began
+        self._waited += took
+        self._read_here = self._read_here or moved
+        self.print(f"waited {took:.0f} s for an answer ({'it stopped growing' if took < ANSWER_MAX_S else 'still moving'})")
+        if moved and self._waited >= ANSWERED_S and len(self._typed_text) >= 25:
+            self.sent_texts.append(self._typed_text)
+            self._typed_text = ""
+        if self.on_wait is not None:
+            await self.on_wait(self._waited)
+
+    def _only_talked(self) -> bool:
+        """A job that was handed over, and a turn that only talked about it:
+        "I'll analyse this with Grok Bot" was taken for a question to the user,
+        and the job ended there with nothing done (30 December 2026). True:
+        the model is told to begin. A question it has after it began, or asks
+        twice, still goes to the user."""
+        done = self._done_summary is not None
+        if not self.handed_over or not (done or self._asked()):
+            return False
+        began = bool(self.steps) or self._began
+        question = not done and self.said[-1].rstrip(' "').endswith("?")
+        if (began and (done or question)) or self._told_to_begin >= (1 if done or question else 2):
+            return False
+        self._told_to_begin += 1
+        self.print("only words, and nothing done: told to go on with the job")
+        self.feedback.append(
+            "Your last reply only had words in it: nothing was done on the computer. The user has asked for this job "
+            "and is waiting. Write the next command lines now, such as open, click or type. Use say with a question "
+            "only if you cannot go on without the user, or before you send, buy or delete something they did not ask "
+            "for. If there is truly nothing to do, write done with the answer."
+        )
+        return True
 
     def _asked(self) -> bool:
         """This turn said something and did nothing else: no action, no wait,
@@ -2104,6 +2393,10 @@ class Brain:
                     result.status = "stuck"
                     result.error = f"{REFUSED_STUCK} in {self._refused_streak} turns in a row, so nothing ran"
                     return True
+            if self._wordy >= WORDS_TURNS_LIMIT:
+                result.status = "stuck"
+                result.error = f"{WORDS_STUCK} in {self._wordy} turns in a row, so nothing ran"
+                return True
             self._nothing_new += 1
             if self._nothing_new >= NOTHING_NEW_TURNS:
                 result.status = "stuck"
@@ -2471,11 +2764,18 @@ class Brain:
                 released = self.executor.release_all()
                 if released:
                     self.print(f"released held input: {' '.join(e.describe() for e in released)}")
-                self.print("interrupted: waiting for the user to be idle for 1.5 s")
+                user = self._cut_why.startswith("user")
+                if user or not self.handed_over:
+                    self.print("interrupted: waiting for the user to be idle for 1.5 s")
+                else:
+                    self.print(f"cut short: {self._cut_why}")
                 while self.user_idle and self.user_idle() < 1.5 and not self.killswitch.stopped:
                     await asyncio.sleep(0.1)
                 self.interrupted.clear()
-                self.feedback.append("The user interrupted; re-check the screen before acting.")
+                if not self.handed_over:
+                    self.feedback.append("The user interrupted; re-check the screen before acting.")
+                elif not user:
+                    self.feedback.append("The screen had changed, so the rest was not sent. Look at it as it is now, and go on.")
             if (why := await self._wait_frames()) is not None:
                 result.status, result.error = "error", f"the app stopped sending the screen: {why}"
                 self.print(f"stopped: {result.error}")
@@ -2489,6 +2789,7 @@ class Brain:
                 and not self._refused_turn  # let the planner act on the refusal before judging completion
                 and not self._stroke_capped  # a drawing cut at the stroke limit is not finished
                 and self.cfg.early_done_threshold is not None
+                and not self.handed_over  # it is over when its result was read, not when the screen looks done
                 and self.decider is not None
                 and not self.cfg.dry_run
             ):
@@ -2504,6 +2805,7 @@ class Brain:
             self._turn_verbs = set()
             self._turn_actions, self._repeat_blocked = [], []
             changes0 = getattr(self.ring, "changes", None)
+            seq0, self._turn_no = getattr(self.ring, "seq", 0), turn
             self._model_failed = False
             self._turn_commands = 0
             # _turn hands these to the model and clears them; a turn planned
@@ -2592,6 +2894,9 @@ class Brain:
                 result.status = "done"
                 result.summary = self._done_summary or " ".join(self.said[-2:]) or "answered"
                 break
+            if self._only_talked() and turn < self.cfg.max_turns:
+                self._done_summary = None
+                continue
             if self._done_summary is None and self._asked():
                 # The model needs the user (the prompt says: use say). Another
                 # turn would only ask again on the same screen; the user
@@ -2665,9 +2970,28 @@ class Brain:
                 break
             # Let the screen react before the next observation.
             await self._settle()
+            if self._sent and not self.cfg.dry_run:
+                self._waited, self._awaits = 0.0, True
+                if self.on_sent is not None:
+                    await self.on_sent()
+                await self._answer_ends()
+            elif self._awaits and self._turn_verbs and self._turn_verbs <= {"wait"} and not self.cfg.dry_run:
+                # It looked, and the answer was not there yet. Such a turn does
+                # not count against the job, up to WAIT_TURNS of them.
+                if self._wait_turns < WAIT_TURNS:
+                    self._wait_turns += 1
+                    self.cfg.max_turns += 1
+                await self._answer_ends()
+            else:
+                self._awaits = False
+            if self.handed_over and not self.cfg.dry_run:
+                self._after_scroll(seq0)
+            if self._got_further() and self.renew_turns and turn < MOST_TURNS:
+                self.cfg.max_turns = max(self.cfg.max_turns, turn + self.renew_turns)
             if self._after_repeat(changes0, result):
                 break
         result.turns = turn
+        result.renewed = bool(self.renew_turns)
         # Clocks still waiting for a screen change are not worth waiting for.
         for w in self._watchers:
             w.cancel()

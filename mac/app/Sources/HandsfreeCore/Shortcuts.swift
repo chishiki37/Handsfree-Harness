@@ -71,6 +71,8 @@ public struct Shortcut: Codable, Equatable, Hashable, Sendable {
     public static let defaultPart = Shortcut(keyCode: 35, modifiers: [.control, .cmd])
     /// Speak replies, or stop speaking them: ⌃⌘H (hear).
     public static let defaultSpeak = Shortcut(keyCode: 4, modifiers: [.control, .cmd])
+    /// Stop the reply that is being read out; the next one is read again: ⌃⌘. (as ⌘. cancels).
+    public static let defaultHush = Shortcut(keyCode: 47, modifiers: [.control, .cmd])
     /// Approve the action Handsfree is asking about: Return, which is
     /// Handsfree's only while it asks (`ShortcutRules.bareKeys`).
     public static let defaultApprove = Shortcut(keyCode: 36, modifiers: [])

@@ -33,6 +33,7 @@ from io import BytesIO
 
 from ..providers._http import AUTO, client, post_json, served_model
 from ..providers.base import ProviderError
+from ..providers.openai_compatible import OpenAICompatibleProvider, default_effort
 from ..types import Frame
 
 VENDOR = "minicpm"
@@ -121,8 +122,6 @@ def digit_confidence(choice: dict) -> float | None:
 class MiniCPMGrounder:
     """Same shape as ProviderGrounder: `await locate(target, frame)` -> frame pixels or None."""
 
-    race = True  # free to ask: the resolver runs it alongside the accessibility lookup
-
     def __init__(self, spec: str, config, *, post=post_json):
         _, _, rest = spec.partition(":")
         if rest.startswith(("http://", "https://")):  # Echo's form: minicpm:http://host:port/v1
@@ -134,6 +133,12 @@ class MiniCPMGrounder:
             self.model = rest
             self.base_url = (config.base_url(VENDOR) or DEFAULT_BASE_URL).rstrip("/")
         self._key = config.api_key(VENDOR)
+        self._config = config
+        self._thinker = None  # ProviderGrounder, for a model that cannot answer in twelve tokens
+        # A server that is also a full-duplex Live has one second for each second.
+        self._shared = str(config.live_provider).startswith("local-realtime:") and self.base_url == (
+            config.base_url("local-realtime") or ""
+        ).rstrip("/")
         self._post = post
         self._lora: bool | None = None
         self._grammar = True
@@ -143,6 +148,13 @@ class MiniCPMGrounder:
         self.input_tokens = 0
         self.output_tokens = 0
         self.last_confidence: float | None = None
+
+    @property
+    def race(self) -> bool:
+        """Free to ask, so the resolver runs it alongside the accessibility
+        lookup. Not when each question is slow (a model that thinks) or takes
+        time from Live: then it is asked only for what accessibility missed."""
+        return not self._shared and not default_effort(self.model)
 
     def headers(self) -> dict[str, str]:
         h = {"content-type": "application/json"}
@@ -162,6 +174,22 @@ class MiniCPMGrounder:
             except Exception:
                 self._lora = False  # a merged or base model, or not llama.cpp
         return self._lora
+
+    async def _ask_thinker(self, frame: Frame, target: str) -> tuple[int, int] | None:
+        """Muse Glimmer picked as the click finder: asked in its own grid, with
+        room to think first. The short request below would get no answer."""
+        if self._thinker is None:
+            from .resolve import ProviderGrounder
+
+            provider = OpenAICompatibleProvider(
+                self.model, self._key, self.base_url, vendor=VENDOR, reasoning_effort=self._config.reasoning_effort
+            )
+            self._thinker = ProviderGrounder(self.spec, self._config, provider)
+        g = self._thinker
+        try:
+            return await g.locate(target, frame)
+        finally:
+            self.input_tokens, self.output_tokens = g.input_tokens, g.output_tokens
 
     async def _ask(self, frame: Frame, target: str) -> dict:
         if self.model == AUTO:
@@ -192,6 +220,10 @@ class MiniCPMGrounder:
         self.calls += 1
         self.last_confidence = None
         try:
+            if self.model == AUTO:
+                self.model = await served_model(self.base_url, self.headers())
+            if default_effort(self.model):
+                return await self._ask_thinker(frame, target)
             data = await self._ask(frame, target)
         except Exception:
             return None  # the resolver reports "not found"; a grounder never stops a turn

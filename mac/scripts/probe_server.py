@@ -211,6 +211,8 @@ IMAGE = {"type": "image_url", "image_url": {"url": "data:image/png;base64," + ba
 
 
 class Server:
+    effort = ""
+
     def __init__(self, url, model, key, timeout):
         self.url, self.model, self.key, self.timeout = url.rstrip("/"), model, key, timeout
         self.root = self.url[:-3] if self.url.endswith("/v1") else self.url
@@ -242,6 +244,10 @@ class Server:
             "chat_template_kwargs": {"enable_thinking": False},
         }
         body.update(extra)
+        if self.effort:  # a model that always thinks: say how much, and leave room for it
+            del body["chat_template_kwargs"]
+            body["reasoning_effort"] = self.effort
+            body["max_tokens"] += 2048
         t0 = time.perf_counter()
         try:
             status, data = self._open(self.url + "/chat/completions", body)
@@ -284,8 +290,10 @@ def main():
     ap.add_argument("--audio", default="", help="a WAV file to use for the hearing test")
     ap.add_argument("--phrase", default="open the calculator and add two and two")
     ap.add_argument("--timeout", type=float, default=120)
+    ap.add_argument("--effort", default="", help='for a model that always thinks (Muse Glimmer): "low"')
     args = ap.parse_args()
     s = Server(args.url, args.model, args.api_key, args.timeout)
+    s.effort = args.effort
     out = {}
 
     print("1. Server")
@@ -346,7 +354,9 @@ def main():
         x, y = int(m.group(1)), int(m.group(2))
         as_pixels, as_grid = in_box(x, y), in_box(x / 1000 * W, y / 1000 * H)
         out["space"] = "pixels" if as_pixels and not as_grid else "norm1000" if as_grid and not as_pixels else "unclear"
-        print(f"   answer {text.strip()!r}: fits pixels={as_pixels}, fits 0-1000 grid={as_grid} -> {out['space']}")
+        print(
+            f"   answer {text.strip()!r}: fits pixels={as_pixels}, fits 0-1000 grid={as_grid} -> {out['space']}  ({ms} ms)"
+        )
     else:
         out["space"] = "unclear"
         print(f"   answer {text.strip()!r}: no two numbers ({status})")

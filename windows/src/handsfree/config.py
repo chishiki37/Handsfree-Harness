@@ -104,6 +104,7 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         "live_wake_word",
         "live_reach",
         "live_detector",
+        "live_captions_you",
         "live_learn",
         "live_collect",
         "live_collect_skip",
@@ -128,6 +129,10 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         "live_planner_steps",
         "live_think",
         "live_cloud_voice",
+        "live_duplex",
+        "live_duplex_server",
+        "live_duplex_detail",
+        "live_fallback",
         "stt_remote",
         "drive_allowed",
         "pointer",
@@ -347,6 +352,9 @@ class Config:
     live_reach: str = "normal"
     # False: loudness alone decides what is a voice, without the speech detector.
     live_detector: bool = True
+    # Full-duplex Live only: also show what speech-to-text wrote down of your own
+    # words. False: the captions are what Handsfree says, and nothing else.
+    live_captions_you: bool = False
     # Self-hosted Live models only: write each tool call's lines and result, and
     # what the model said, to brain.log. Includes typed text; off by default.
     live_debug: bool = False
@@ -361,6 +369,20 @@ class Config:
     live_provider: str = "gemini-live:gemini-live-1"
     grounder: str = "gemini-computer-use:gemini-3.5-flash-lite"  # "" = AX only
     live_silence_ms: int = 300  # end-of-speech silence before the live model answers
+    # Full-duplex Live on a model you host (live/duplex.py), for a
+    # `local-realtime:` model. "auto": when its name says MiniCPM-o; "on"; "off".
+    live_duplex: str = "auto"
+    # Which server runs it: "auto" (asked at connect), "sglang" (SGLang-Omni) or
+    # "vllm" (vLLM-Omni).
+    live_duplex_server: str = "auto"
+    # How finely the model sees each second's picture, 1 to 9 (SGLang-Omni
+    # only). Higher reads smaller text and takes longer; lower it when Live
+    # falls behind.
+    live_duplex_detail: int = 4
+    # The Live to use when that one cannot be reached or goes away:
+    # "local-omni:auto", your turn-based Live at base_urls.local-omni. "" = none.
+    # Only a model you host; nothing falls back to a company.
+    live_fallback: str = ""
     # Turn-based Live with a transcript (local-omni with local_omni_hears =
     # "stt"): run requests that are fixed operations, alone or chained ("open
     # Safari and go to apple.com", "close this tab", "scroll down twice"),
@@ -772,6 +794,19 @@ def load_config(
         raise ConfigError(
             f"live_reach must be near, normal or far, not {cfg.live_reach!r} "
             "(check HANDSFREE_LIVE_REACH or the config file)"
+        )
+    for name, ok in (("live_duplex", ("auto", "on", "off")), ("live_duplex_server", ("auto", "sglang", "vllm"))):
+        value = str(getattr(cfg, name) or "auto").strip().lower()
+        if value not in ok:
+            raise ConfigError(f"{name} must be {', '.join(ok[:-1])} or {ok[-1]}, not {value!r}")
+        setattr(cfg, name, value)
+    if not 1 <= cfg.live_duplex_detail <= 9:
+        raise ConfigError(f"live_duplex_detail must be between 1 and 9, not {cfg.live_duplex_detail}")
+    cfg.live_fallback = str(cfg.live_fallback or "").strip()
+    if cfg.live_fallback and split_spec(cfg.live_fallback)[0] not in ("local-omni", "local-realtime"):
+        raise ConfigError(
+            "live_fallback must be a Live model you host (local-omni:... or local-realtime:...), "
+            f"not {cfg.live_fallback!r}"
         )
     # public #1220: a planner on this computer keeps the safety check and
     # speech-to-text on it too, unless the user named a hosted one.

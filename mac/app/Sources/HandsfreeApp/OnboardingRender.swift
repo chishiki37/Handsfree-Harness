@@ -66,7 +66,7 @@ enum OnboardingRender {
             s.agentAccounts = Dictionary(uniqueKeysWithValues: AgentCLI.allCases.map { ($0, AgentAccount.checking) })
         },
         Shot(name: "1-share", step: .share),
-        Shot(name: "1-share-private", step: .share) { s in s.captureMode = .app; s.privateApp = "Safari" },
+        Shot(name: "1-share-private", step: .share) { s in s.captureMode = .app; s.privateApps = ["Safari", "Notes"] },
         Shot(name: "2-permissions", step: .permissions),
         Shot(name: "2-permissions-none", step: .permissions, grants: [false, false, false]),
         Shot(name: "2-permissions-all", step: .permissions, grants: [true, true, true]),
@@ -92,7 +92,7 @@ enum OnboardingRender {
         s.agentAccounts = accounts([])
         s.speechModel = ""
         s.captureMode = .screen
-        s.privateApp = ""
+        s.privateApps = []
         s.mode = .background
         s.voiceOn = false
         s.voiceService = "mac"

@@ -2,8 +2,8 @@ import Foundation
 
 /// The capture setting. `screen` (the default) streams the whole display the
 /// user works on, every window, like other screen agents. `app` is Private
-/// mode: only the target app's windows, fail-closed, masked, first frame
-/// checked; without a target app nothing is captured.
+/// mode: only the windows of the apps you picked (one or more), fail-closed,
+/// masked, first frame checked; without one nothing is captured.
 public enum CaptureMode: String, Codable, CaseIterable, Sendable {
     case screen
     case app
@@ -18,13 +18,18 @@ public enum CaptureMode: String, Codable, CaseIterable, Sendable {
         return targetApp == nil ? defaultMode : .app
     }
 
+    /// Private mode, whether or not an app is picked: with none, nothing may
+    /// be captured, read or acted in. An empty list never means "any app";
+    /// only `screen` does.
+    public var sharedOnly: Bool { self == .app }
+
     /// Frames are masked to the target's windows, cropped, and bound to its
     /// process instance (Private mode only).
-    public func guardsFrames(targetApp: String?) -> Bool { self == .app && targetApp != nil }
+    public func guardsFrames(targetApp: String?) -> Bool { sharedOnly }
 
     /// Drive mode refuses clicks that would land on another app's window
     /// (Private mode only; on the whole screen the agent may act anywhere).
-    public func restrictsClicks(targetApp: String?) -> Bool { self == .app && targetApp != nil }
+    public func restrictsClicks(targetApp: String?) -> Bool { sharedOnly }
 }
 
 /// What the screen capturer may show the brain. Pure, so the privacy rule is
@@ -151,13 +156,16 @@ public struct StackedWindow: Equatable, Sendable {
     public var x, y, w, h: Double
     public var isTarget: Bool
     public var owner: String?
-    public init(x: Double, y: Double, w: Double, h: Double, isTarget: Bool, owner: String? = nil) {
+    /// The owning process, when known.
+    public var pid: Int32?
+    public init(x: Double, y: Double, w: Double, h: Double, isTarget: Bool, owner: String? = nil, pid: Int32? = nil) {
         self.x = x
         self.y = y
         self.w = w
         self.h = h
         self.isTarget = isTarget
         self.owner = owner
+        self.pid = pid
     }
 
     public func contains(_ px: Double, _ py: Double) -> Bool { px >= x && px < x + w && py >= y && py < y + h }

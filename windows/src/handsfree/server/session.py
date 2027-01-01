@@ -3,14 +3,17 @@
 import asyncio
 import json
 import math
+import re
 import struct
 import sys
 import time
 import unicodedata
 import uuid
+from collections.abc import Callable
 from collections import deque
 from contextlib import AsyncExitStack, contextmanager, suppress
 from dataclasses import asdict, replace
+from pathlib import Path
 from io import BytesIO
 
 from PIL import Image
@@ -31,7 +34,7 @@ from ..audio.stt import (
 )
 from ..audio.utterance import clean_transcript, heard_speech, is_stop, live_switch, new_topic
 from ..brain import BrainConfig
-from ..brain.loop import REFUSED_STUCK
+from ..brain.loop import REFUSED_STUCK, WORDS_STUCK
 from ..brain.prompt import BACKGROUND_HINT
 from ..commands import PIXELS
 from ..config import TURN_SECONDS, split_spec
@@ -49,8 +52,8 @@ from ..tasks import TaskStore
 from ..tasks.routines import Recording
 from ..elements import ElementStore
 from ..types import Frame
-from .dispatch import DryRunOnly, MissingKey, SessionBrain, WireGate, WireSink, scripted
-from . import routines
+from .dispatch import ACTS, USER_BUSY, DryRunOnly, MissingKey, SessionBrain, WireGate, WireSink, scripted
+from . import parts, routines
 from .harness import SessionHarness
 from .meeting import Meetings
 from .miccheck import MicCheck
@@ -58,6 +61,9 @@ from .part import PICTURE as PART_PICTURE
 from .part import SelectedPart
 
 HEADER = struct.Struct(">BdI")
+# A job steps aside for the user's hands: how long nothing may move before it
+# acts again, how soon it looks once more, and when it says that it waits.
+QUIET_LOOK_S, QUIET_AGAIN_S, TELL_BUSY_S = 0.4, 1.0, 8.0
 OVERLAY_CHARS = 40  # the app's overlay label (CompanionNotice.limit)
 ACTION_TIMES_KEPT = 200
 MODES = {"dry-run", "background", "drive", "guide"}
@@ -180,6 +186,25 @@ def _point(value):
     return {"x": float(x), "y": float(y)}
 
 
+TYPED = re.compile(r'\b((?:type|write)\s+(?:#\d+\s+)?)"(?:[^"\\]|\\.)*"?', re.I)
+
+
+def _untyped(m) -> str:
+    return m.group(1) + '"…"'
+
+
+STARTED = time.time()
+
+
+def changed_since_start(root: Path | None = None) -> bool:
+    """Handsfree's own files are newer than this process: an update waits for a restart."""
+    try:
+        files = (root or Path(__file__).resolve().parent.parent).rglob("*.py")
+        return any(p.stat().st_mtime > STARTED + 1 for p in files)
+    except OSError:
+        return False
+
+
 def log(line: str) -> None:
     """One line on stderr: the app keeps the brain's stderr as brain.log."""
     print(line, file=sys.stderr, flush=True)
@@ -225,11 +250,15 @@ def failure_message(result) -> str:
             text = f"Model call failed ({model})" + (f": {reason}" if reason else "")
         else:
             text = "Task failed" + (f": {reason}" if reason else "")
+    elif result.status == "max_turns" and getattr(result, "renewed", False):
+        text = f"I got no further in the last {parts.PART_TURNS} steps"
     elif result.status == "max_turns":
         unit = "turn" if result.turns == 1 else "turns"
         text = f"Stopped after {result.turns} {unit} without finishing"
     elif result.status == "timeout":
         text = "Task exceeded its time limit"
+    elif result.status == "stuck" and (result.error or "").startswith(WORDS_STUCK):
+        text = "Stopped: the planner's model kept describing what it would do and wrote no commands, so nothing ran"
     elif result.status == "stuck" and (result.error or "").startswith(REFUSED_STUCK):
         # No model text in it: the reason only counts turns (public #1226).
         text = (
@@ -307,6 +336,21 @@ class Session:
         # Tasks whose last run ended on a question to the user (public #1164):
         # MCP reports them as needing input, not completed.
         self.asked = set()
+        self.user_spoke: bool | None = None  # since the last line that was read out; None: the app is told their words
+        self._spoken = ("", "")  # that line, and how it was sent
+        self.stopped_by = ""  # what ended the last job early, for the log and for who handed it over
+        # A job that was handed over steps aside for the user's mouse and keyboard (`quiet`).
+        self.touch = asyncio.Event()
+        self.probing = False
+        self.just_asked = False  # the user has just allowed the line that is about to be sent
+        self.in_flight = ""  # the verb of the line the client has now
+        self.more_time: Callable[[], None] = lambda: None
+        self.told_to_wait = False
+        self.left_off: dict[int, dict] = {}  # task id -> the parts of a job that ended early
+        self.going_on: dict | None = None  # the same, for the job that starts next
+        self.found: dict[int, str] = {}  # what the earlier parts of a job brought
+        self.steps_done: dict[int, list[str]] = {}  # what a job had done when it was stopped
+        self.ended: dict[int, tuple[str, str, list[str]]] = {}  # how a planned task ended, for who handed it over
         self.state = {}
         self.state_t = 0.0  # monotonic time of the last client.state
         # When and after which command a line last moved keyboard focus
@@ -423,7 +467,24 @@ class Session:
 
             self.telemetry = Telemetry(cfg.runs_dir, self.clock, session_id=self.id)
 
+    def spoken_anew(self, text: str) -> str:
+        """The same answer to a second question is spoken again. The app leaves
+        out a line that it has just read, until it is sent words of the user;
+        when those are not shown, the line gets a second space instead."""
+        plain = " ".join(text.split())
+        if plain == self._spoken[0]:
+            if not self.user_spoke:
+                return self._spoken[1]  # written and said in one reply: read once
+            if self._spoken[1] == text:
+                text = text.replace(" ", "  ", 1) if " " in text.strip() else f"{text.rstrip('.')}.."
+        self.user_spoke, self._spoken = False, (plain, text)
+        return text
+
     async def emit(self, kind, **data):
+        if self.user_spoke is not None and (
+            kind == "say" or kind == "live.transcript" and data.get("final") and data.get("role") == "agent"
+        ):
+            data["text"] = self.spoken_anew(data["text"])
         if self.ws is not None:
             await self.ws.send(
                 json.dumps(
@@ -873,7 +934,7 @@ class Session:
                 # client cannot tell): never keep an older focus.
                 # Checked first: a malformed hold rejects the whole report,
                 # never half of it.
-                self.note_frames_held(d.get("frames_held"))
+                self.note_frames_held(d.get("frames_held"), d.get("frontmost_app"))
                 self.state.pop("ax_focus", None)
                 # The same for the front app's bundle id: a report without
                 # it (another app in front in Private mode) is unknown.
@@ -900,7 +961,10 @@ class Session:
                     await self.harness.watch_step(d)
             case "mic.check":
                 await (self.mic.start() if d.get("on") is True else self.mic.stop())
+            case "computer.input.nack" if d.get("scope") != "escape" and self.steps_aside():
+                await self.touched()
             case "computer.input.nack":
+                self.stopped_by = "Esc or the Stop button" if d.get("scope") == "escape" else "the mouse or keyboard"
                 await self.stop()
                 if self.harness is not None:
                     await self.harness.watch_drop()
@@ -974,6 +1038,52 @@ class Session:
                     await self.publish_tasks()
             case _:
                 raise ValueError("unknown event")
+
+    def steps_aside(self) -> bool:
+        """The job at work was handed over by a full-duplex Live model: the
+        user's mouse and keyboard hold it up, and it goes on by itself. It used
+        to end there, and had to be told to carry on (31 December 2026). Esc
+        twice, the Stop button and a spoken stop still end it."""
+        return self.mode == "drive" and not self.stopping and bool(getattr(self.planning, "handed_over", ""))
+
+    async def touched(self) -> None:
+        """The user moved the mouse or typed. Only a line that is being carried
+        out is broken off; thinking and waiting go on."""
+        self.touch.set()
+        if self.in_flight and not self.probing:
+            verb, self.in_flight = self.in_flight, ""
+            ok = verb not in ACTS
+            if not ok:
+                self.planning.interrupt("user input")
+            self.resolve(self.cmd_id, {"ok": ok} if ok else {"ok": False, "error": USER_BUSY})
+        self.status = ""
+        await self.label("Listening")  # nothing acts now: the client takes commands again, and reports no more input
+
+    async def quiet(self) -> bool:
+        """Before a line acts: True when the user's hands are still. Else it
+        waits until they are, and False: the screen has to be looked at again."""
+        allowed, self.just_asked = self.just_asked, False
+        if self.status in ("Working", "Thinking"):
+            return True  # any input since would have been reported
+        began, self.probing = time.monotonic(), True
+        waited = False
+        try:
+            while True:
+                self.touch.clear()
+                await self.label("Working")  # now the client reports input
+                try:
+                    async with asyncio.timeout(QUIET_LOOK_S):
+                        await self.touch.wait()
+                except TimeoutError:
+                    return allowed or not waited
+                waited = True
+                self.more_time()
+                if not self.told_to_wait and time.monotonic() - began >= TELL_BUSY_S:
+                    self.told_to_wait = True
+                    await self.emit("say", text="I'll go on as soon as you're not using the mouse or keyboard.")
+                await asyncio.sleep(QUIET_AGAIN_S)
+        finally:
+            self.probing = False
 
     def draw_event(self, d):
         """`draw.event` from the client: the user cleared or dismissed drawings,
@@ -1181,7 +1291,7 @@ class Session:
             envs = self.cfg.key_envs.get(vendor) or [vendor.upper() + "_API_KEY"]
             raise MissingKey(vendor, envs[0], self.platform)
 
-    async def start(self, text, mode=None, provider=None, decider=None, key=None, user=False):
+    async def start(self, text, mode=None, provider=None, decider=None, key=None, user=False, hint=""):
         """user=True only for tasks the user started in the app (typed, spoken,
         re-activated user task): their origin is "user" and the app may
         remember them. Live delegation, MCP clients and model-added tasks are not."""
@@ -1239,6 +1349,9 @@ class Session:
         except Exception:
             self.mode = previous
             raise
+        if hint:
+            b.hints.append(hint)
+            b.handed_over = hint
         t = self.tasks.activate(key) if key else self.tasks.add(text, activate=True)
         if self.telemetry:
             self.telemetry.event("task_start", task_id=t.id, mode=self.mode)
@@ -1273,16 +1386,22 @@ class Session:
         await self.emit("say", text=answer)
         return self.describe(t)
 
-    def note_frames_held(self, reason):
+    def note_frames_held(self, reason, app=None):
         """client.state's frames_held: a short reason while the client holds
         frames, absent once they flow again. Frames that arrived before now
         (brain time) may be stale."""
         if reason is None:
+            if self.frames_held is not None and (took := self.clock.now() - self.frames_held[1]) >= 1:
+                log(f"screen: shown again after {took:.0f} s")
             self.frames_held = None
             self.ring.notify()
             return
         if not isinstance(reason, str) or not reason or len(reason) > 200 or not reason.isprintable():
             raise ValueError("invalid frames_held")
+        if self.frames_held is None or self.frames_held[0] != reason:
+            told = getattr(self.cfg, "live_debug", False) and isinstance(app, str) and app
+            where = f", with {redact(app)[:60]} in front" if told else ""
+            log(f"screen: the app holds it back ({redact(reason)}){where}")  # one of its own fixed lines
         if self.frames_held is None:
             self._frame_generation += 1
         self.frames_held = (reason, self.frames_held[1] if self.frames_held else self.clock.now())
@@ -1351,9 +1470,52 @@ class Session:
             await self.label("Listening")
             await self.publish_tasks()
 
+    def _planner_lines(self, t):
+        """The planner's own account, for brain.log. Without it a job that went
+        wrong, or never began, left no trace. Only with live_debug on: the lines
+        name what is on the user's screen. Typed text is masked all the same."""
+        if not getattr(self.cfg, "live_debug", False):
+            return None
+        return lambda line: log(f"task {t.id}: {redact(TYPED.sub(_untyped, ' '.join(str(line).split())))[:400]}")
+
     async def plan(self, b, t, routine=None):
         candidate = None
         result = None
+        began = time.monotonic()
+        log(f"task {t.id} started ({redact(str(getattr(getattr(b, 'provider', None), 'name', '') or 'no model'))}, {self.mode})")
+        self.stopped_by = ""
+        self.told_to_wait, self.in_flight = False, ""
+        if (lines := self._planner_lines(t)) is not None:
+            b.print = lines
+        last = None  # the planner that was at work when it ended
+        found: list[str] = []  # what came of the parts of a job that are done (server/parts.py)
+        if getattr(b, "handed_over", False):
+            sent = 0
+
+            async def tell_sent() -> None:
+                # Half a minute of nothing looked like a job that had died.
+                nonlocal sent
+                sent += 1
+                await self.emit(
+                    "say",
+                    text="I've sent the first message, and I'm waiting for the answer."
+                    if sent == 1
+                    else "I've read that, and sent the next message.",
+                )
+
+            told_at = 0.0
+
+            async def tell_wait(waited: float) -> None:
+                nonlocal told_at
+                if waited < told_at:
+                    told_at = 0.0  # another message
+                if waited - told_at >= 55:
+                    told_at = waited
+                    await self.emit("say", text="Still waiting for the answer.")
+
+            b.on_sent, b.on_wait = tell_sent, tell_wait
+            if self.cfg.max_turns <= 0:
+                b.cfg.max_turns = b.renew_turns = parts.PART_TURNS
         try:
             await self.publish_tasks()
             await self.label("Thinking")
@@ -1363,14 +1525,19 @@ class Session:
             async with asyncio.timeout(TURN_SECONDS if limit is None else limit) as clock:
 
                 def turn_begins() -> None:
+                    if lines is not None:
+                        lines(f"a turn begins at {time.monotonic() - began:.0f} s")
                     clock.reschedule(asyncio.get_running_loop().time() + TURN_SECONDS)
 
                 if limit is None:
                     b.on_turn = turn_begins  # no limit for the task, one for each turn
+                    self.more_time = lambda: clock.reschedule(asyncio.get_running_loop().time() + TURN_SECONDS)
                 await self.fresh(allow_held=True)
                 self.planning = b
                 try:
-                    if routine is None:
+                    if routine is None and getattr(b, "handed_over", False):
+                        b, result = await self.run_parts(b, t, found)
+                    elif routine is None:
                         result = await b.run(t.title)
                     else:
                         result = await routines.replay(b, routine)
@@ -1387,7 +1554,7 @@ class Session:
                                 await self.harness.arm(b, routine.request)
                             result = await b.run(routine.request)
                 finally:
-                    self.planning = None
+                    last, self.planning = self.planning, None
                     if self.harness is not None:
                         self.harness.finish(b, t.title, result)
             if b.cfg.guide:
@@ -1407,6 +1574,12 @@ class Session:
             # "asked": the model put a question to the user (spoken as a say
             # line); the user answers with a new request. Not a failure.
             if result.status in ("done", "asked"):
+                self.ended[t.id] = (result.status, result.summary or "", list(b.said[-3:]))
+                self.found[t.id] = parts.account([], found[:-1])
+                log(
+                    f"task {t.id} {result.status}: {result.turns} turns, {result.commands} lines, "
+                    f"{time.monotonic() - began:.0f} s"
+                )
                 self.tasks.note(result.summary or result.status, t.id)
                 if result.status == "asked":
                     self.asked.add(t.id)
@@ -1414,9 +1587,11 @@ class Session:
                     candidate = b.recording.candidate(result.status)
             else:
                 message = failure_message(result)
+                self.steps_done[t.id] = list(getattr(last or b, "confirmed", ()))[-12:]
                 if result.status == "timeout" or timed_out(result.error or ""):
                     message = with_hint(message, slow_local_hint(self.cfg, self.platform))
                 self.tasks.note(failure_note(result, message), t.id)
+                self.ended[t.id] = (result.status, " ".join(filter(None, (message, parts.account([], found)))), [])
                 self.stopped.add(t.id)
                 log(f"task {t.id} {result.status}: {message}")
                 await self.emit("error", code=result.status, message=message)
@@ -1424,15 +1599,20 @@ class Session:
             message = with_hint("Task exceeded its time limit", slow_local_hint(self.cfg, self.platform))
             self.stopped.add(t.id)
             self.tasks.note(message, t.id)
+            self.ended[t.id] = ("timeout", message, [])
             log(f"task {t.id} timeout: {message}")
             await self.emit("error", code="timeout", message=message)
         except asyncio.CancelledError:
+            why = f" by {self.stopped_by}" if self.stopped_by else ""
+            log(f"task {t.id} stopped{why} after {time.monotonic() - began:.0f} s")
+            self.steps_done[t.id] = list(getattr(last or b, "confirmed", ()))[-12:]
             await self._cancelled_job(t)
             raise
         except AgentActing as exc:
             # Another run acts on this computer (safety/acting.py).
             self.stopped.add(t.id)
             self.tasks.note(str(exc), t.id)
+            self.ended[t.id] = ("refused", str(exc), [])
             log(f"task {t.id} refused: {acting_code(exc)}")
             await self.emit("error", code=acting_code(exc), message=str(exc))
         except Exception as exc:
@@ -1442,6 +1622,57 @@ class Session:
         await self.publish_tasks(t.id, candidate)
         await self.label("Listening")
 
+    async def run_parts(self, b, t, found: list[str]):
+        """A job that was handed over, part by part; -> (the last planner, its result)."""
+        await self.label("Thinking")
+        left, self.going_on = self.going_on, None
+        jobs, again = left["jobs"] if left else [], ""
+        if left:
+            # "Carry on": the same parts, from the one it was in. It was split
+            # anew, came out as one, and the parts that were done were lost.
+            found += left["found"]
+            b.sent_texts += left["sent"]
+            again = parts.broken_off(t.title)
+            log(f"task {t.id}: goes on with part {len(found) + 1} of {len(jobs)}" if jobs else f"task {t.id}: goes on")
+        else:
+            jobs = await parts.split(b.provider, t.title)
+        added: list[str] = list(left["added"]) if left else []
+        self.left_off[t.id] = here = {"jobs": jobs, "found": found, "added": added, "sent": b.sent_texts}
+        if not jobs:
+            result = await b.run(t.title)
+            if result.status in ("done", "asked"):
+                self.left_off.pop(t.id, None)
+            return b, result
+        if not left:
+            log(f"task {t.id}: {len(jobs)} parts")
+            for n, job in enumerate(jobs):
+                b.print(f"part {n + 1} of {len(jobs)}: {job}")
+        first, result, start = b, None, min(len(found), len(jobs) - 1)
+        for n in range(start, len(jobs)):
+            if n > start:
+                b = self.brain(planning=True, model=first.provider)
+                b.hints.append(first.handed_over)
+                b.handed_over, b.print = first.handed_over, first.print
+                b.on_sent, b.on_wait = first.on_sent, first.on_wait
+                b.on_turn, b.sent_texts = first.on_turn, first.sent_texts
+                b.cfg.max_turns = parts.PART_TURNS if self.cfg.max_turns <= 0 else self.cfg.max_turns
+                b.renew_turns = parts.PART_TURNS if self.cfg.max_turns <= 0 else 0
+                if self.harness is not None:
+                    await self.harness.arm(b, jobs[n])
+                self.planning = b
+                await self.emit("say", text=f"Part {n} is done. Now part {n + 1} of {len(jobs)}.")
+            result = await b.run(parts.told(t.title, jobs, n, found, added) + (again if n == start else ""))
+            here["sent"] = b.sent_texts
+            added += [x for x in b.transcript if x not in added]
+            log(f"task {t.id} part {n + 1} of {len(jobs)} {result.status}: {result.turns} turns")
+            if result.status != "done":
+                break
+            found.append(" ".join((result.summary or "done").split())[:1500])
+            self.tasks.note(f"Part {n + 1} is done ({jobs[n][:120]}): {found[-1]}"[:900], t.id)
+        if result.status in ("done", "asked"):
+            self.left_off.pop(t.id, None)
+        return b, result
+
     async def task_crashed(self, t, exc: Exception) -> None:
         """An unexpected exception ended the task: name it instead of a bare "Task failed"."""
         message = f"Task failed: {error_text(exc)}"[:300]
@@ -1449,6 +1680,7 @@ class Session:
             message = with_hint(message, slow_local_hint(self.cfg, getattr(self, "platform", None)))
         self.stopped.add(t.id)
         self.tasks.note(message, t.id)
+        self.ended[t.id] = ("failed", message, [])
         log(f"task {t.id} failed: {message}")
         await self.emit("error", code="task", message=message)
 
@@ -1643,11 +1875,18 @@ class Session:
                 except ValueError:
                     continue
             candidates.append(alt)
+        if (own := self.own_fallback(spec)) is not None:
+            candidates.append(own)
         first_reason = ""
         for n, candidate in enumerate(candidates):
             backend = None
             try:
-                backend = make_backend(candidate, cfg, silence_ms=cfg.live_silence_ms)
+                own = cfg
+                if candidate == getattr(cfg, "live_fallback", "") and voice_stays_yours(cfg):
+                    # The fallback may be a model that only reads (the planner's):
+                    # it gets what you said as text, whatever the app has set.
+                    own = replace(cfg, local_omni_hears="stt")
+                backend = make_backend(candidate, own, silence_ms=cfg.live_silence_ms)
                 grounder = None
                 if sight := grounder_spec(candidate, cfg):
                     try:
@@ -1676,16 +1915,62 @@ class Session:
                 await self.emit("live.state", on=False, provider=name, error=first_reason)
                 raise LiveStartError(first_reason) from None
         if n:
-            log(f"Live: {redact(spec)} did not connect; using {backend.name} (same company)")
+            whose = "your fallback" if candidates[n] == self.own_fallback(spec) else "same company"
+            log(f"Live: {redact(spec)} did not connect; using {backend.name} ({whose})")
         self.live = agent
         if hasattr(backend, "part"):
             backend.part = self.part
         self.drop_audio()
         self.audio_overflow = False
-        await self.emit("live.state", on=True, provider=backend.name, fps=backend.max_fps, audio_rate=24000, wakes=agent.wakes)
+        shown = backend.name
+        if getattr(backend, "only_writes", False) is True:
+            # The app reads out the replies of the models that only write, and
+            # knows them by this name (ClientSession.liveTalks).
+            shown = "local-omni:" + shown.partition(":")[2]
+        await self.emit("live.state", on=True, provider=shown, fps=backend.max_fps, audio_rate=24000, wakes=agent.wakes)
+        if await asyncio.to_thread(changed_since_start):
+            log("Live: Handsfree's files are newer than this process: quit and reopen the app to use them")
+            await self.emit("say", text="Handsfree was updated. Quit it and open it again to use the new version.")
         # Listening tells clients to drop pending commands and release held input.
         if not self.turn_busy():
             await self.label("Listening")
+
+    def own_fallback(self, spec):
+        """`live_fallback`, for a Live you host that cannot be used: another
+        one you host (config.py allows nothing else). None when there is none,
+        or a client other than the app may not pick it."""
+        alt = getattr(self.cfg, "live_fallback", "")
+        if not isinstance(alt, str) or not alt or alt == spec or split_spec(spec or "")[0] != "local-realtime":
+            return None
+        if not self.owner:
+            try:
+                egress.check("live provider", alt, self.cfg)
+            except ValueError:
+                return None
+        return alt
+
+    async def live_fall_back(self, agent):
+        """The Live server went away in the middle of a session: go on with the
+        fallback, as muted as before. True when that was tried: the app is not
+        told that Live went off in between (it would stop the microphone), only
+        if the fallback does not start either."""
+        spec = self.live_spec
+        alt = self.own_fallback(spec or self.cfg.live_provider)
+        if alt is None or self.live is not agent or self.guard_tripped():
+            return False
+        log(f"Live: the server went away; going on with {redact(alt)}")
+        await self.stop()  # what was being done was decided by the model that is gone
+        if self.live is not agent:
+            return True  # Live was switched off meanwhile
+        await self.live_stop(False)
+        with suppress(LiveStartError, ValueError):  # said in live.state
+            await self.live_start(alt, speak=agent.speak)
+        self.live_spec = spec  # a new topic tries the Live the user picked again
+        if self.live is not None:
+            if agent.muted:
+                await self.live.set_muted(True)
+            await self.emit("say", text="The Live model's server went away, so I'm using your fallback.")
+        return True
 
     async def live_fresh(self, say=True):
         """A new topic: Live forgets the conversation so far. What was said
@@ -1721,6 +2006,7 @@ class Session:
 
     async def live_stop(self, notify=True, *, disconnected=False):
         agent, self.live = self.live, None
+        self.user_spoke, self._spoken = None, ("", "")
         await self.meetings.stop()  # a mode of Live: it ends with it, and writes its notes
         if agent is None:
             return

@@ -39,6 +39,7 @@ Drag the bar where you want it. What it hears and says shows under it for a few 
 | `Ctrl+Alt+M` | Mute or unmute |
 | `Ctrl+Alt+N` | New topic |
 | `Ctrl+Alt+R` | Read replies aloud, on or off |
+| `Ctrl+Alt+S` | Stop the reply being read. The next one is read again |
 | `Ctrl+Alt+P` | Ask about a part of the screen: drag over it. Press again to let it go |
 | `Esc` twice | Stop everything |
 

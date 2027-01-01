@@ -142,6 +142,21 @@ def is_stop(text: str) -> bool:
     return len(parts) in (2, 3) and len(set(parts)) == 1 and parts[0] in _STOP_WORDS
 
 
+_CALLS_OFF = re.compile(r"\b(?:stop|cancel|abort|never ?mind|forget (?:it|that|about it))\b", re.I)
+_AROUND_STOP = frozenset(
+    "stop cancel abort never mind nevermind forget it that this about no nope wait ok okay please now just the a job task "
+    "everything all hey handsfree doing what you are you're i said oh uh um".split()
+)
+
+
+def calls_off(text: str) -> bool:
+    """"Never mind, stop stop", "no, cancel that": words that only call off
+    what is being done, though not a stop word alone (`is_stop`). Not "stop the
+    music", nor any request that has the word in it."""
+    words = re.findall(r"[a-z']+", text.lower().replace("’", "'"))
+    return 0 < len(words) <= 10 and bool(_CALLS_OFF.search(text)) and all(w in _AROUND_STOP for w in words)
+
+
 # Live's own switches, said as the whole utterance. A bare "mute" stays what it
 # was: the Mac's sound (live/quick.py). While Handsfree is muted, only words that
 # name it count (`unmutes`).

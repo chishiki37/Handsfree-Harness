@@ -245,3 +245,7 @@ tccutil reset ScreenCapture ai.handsfree.harness
 tccutil reset Accessibility ai.handsfree.harness
 make open
 ```
+
+## Optional: a Live model that listens, watches and talks at once
+
+MiniCPM-o 5.5 as Live, with a second model as planner: see [LIVE-DUPLEX.md](LIVE-DUPLEX.md).

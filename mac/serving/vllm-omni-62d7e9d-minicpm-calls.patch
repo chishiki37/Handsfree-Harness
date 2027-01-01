@@ -1,0 +1,91 @@
+diff --git a/vllm_omni/model_executor/models/minicpmo_5_5/duplex/data_plane.py b/vllm_omni/model_executor/models/minicpmo_5_5/duplex/data_plane.py
+index b1a02e4..abcc5dc 100644
+--- a/vllm_omni/model_executor/models/minicpmo_5_5/duplex/data_plane.py
++++ b/vllm_omni/model_executor/models/minicpmo_5_5/duplex/data_plane.py
+@@ -2,6 +2,7 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+ """Project completed tool spans separately from speech and private reasoning."""
+ 
++import os
+ from collections.abc import Iterator
+ 
+ from tokenizers.decoders import DecodeStream
+@@ -17,6 +18,10 @@ from vllm_omni.model_executor.models.minicpmo_4_5.duplex.data_plane import (
+ 
+ from .tools import ToolProtocol, ToolStream
+ 
++# What the model writes each second, for finding out why a call is missing. It
++# shows the conversation in the server's window, so it is off unless asked for.
++LOG_UNITS = os.environ.get("MINICPM_LOG_UNITS") == "1"
++
+ 
+ class MiniCPMO55DataPlane(MiniCPMO45DataPlaneSession):
+     _audio_can_open_turn = True
+@@ -113,6 +118,8 @@ class MiniCPMO55DataPlane(MiniCPMO45DataPlaneSession):
+                 )
+                 return
+             final = stream.unit_finals.popleft() if stream.unit_finals else True
++            if LOG_UNITS and len(current) > 6:
++                print("unit:", stream.protocol.tokenizer.decode(list(current)), flush=True)
+             for event in stream.feed(current[unit.non_spoken]):
+                 yield result(**event)
+             if unit.model_listen or unit.empty_spoken:
+diff --git a/vllm_omni/model_executor/models/minicpmo_5_5/duplex/tool_sampling.py b/vllm_omni/model_executor/models/minicpmo_5_5/duplex/tool_sampling.py
+index ca0d7f3..b834a0e 100644
+--- a/vllm_omni/model_executor/models/minicpmo_5_5/duplex/tool_sampling.py
++++ b/vllm_omni/model_executor/models/minicpmo_5_5/duplex/tool_sampling.py
+@@ -18,6 +18,7 @@ class SlotDecoder:
+     budget_reached: int
+     terminators: frozenset[int]
+     abort: int
++    hold: int | None = None
+ 
+     @classmethod
+     def from_tokenizer(cls, tokenizer):
+@@ -27,13 +28,17 @@ class SlotDecoder:
+                 raise ValueError(f"Missing duplex token {name}")
+             return int(value)
+ 
++        # A hold ends the slot too (SGLang-Omni: non_spoken_natural_terminators).
++        held = tokenizer.convert_tokens_to_ids("<|non_spoken_hold|>")
++        hold = None if held is None or held == getattr(tokenizer, "unk_token_id", None) else int(held)
+         return cls(
+             token("</ai_spoken_slot>"),
+             token("<ai_non_spoken_slot>"),
+             token("</ai_non_spoken_slot>"),
+             token("<|non_spoken_budget_reached|>"),
+-            frozenset(token(t) for t in ("<|no_action|>", "<|non_spoken_eos|>")),
++            frozenset((token("<|no_action|>"), token("<|non_spoken_eos|>"), *(() if hold is None else (hold,)))),
+             token("<|non_spoken_abort|>"),
++            hold,
+         )
+ 
+     def sample(
+diff --git a/vllm_omni/model_executor/models/minicpmo_5_5/duplex/tools.py b/vllm_omni/model_executor/models/minicpmo_5_5/duplex/tools.py
+index 3faf29d..8764311 100644
+--- a/vllm_omni/model_executor/models/minicpmo_5_5/duplex/tools.py
++++ b/vllm_omni/model_executor/models/minicpmo_5_5/duplex/tools.py
+@@ -68,6 +68,7 @@ class ToolProtocol:
+         self.stop = slots.non_spoken_end
+         self.abort = slots.abort
+         self.budget_reached = slots.budget_reached
++        self.hold = slots.hold
+         self.listen = self.token("<|listen|>")
+         self.turn_end = self.token("<|turn_eos|>")
+         self.spoken_boundaries = frozenset(
+@@ -162,7 +163,7 @@ class ToolStream:
+         return cls(protocol, {tool.function.name: tool for tool in definitions})
+ 
+     def feed(self, ids: Sequence[int]):
+-        """Consume one non-spoken slot, carrying unfinished XML only across budget cutoffs."""
++        """Consume one non-spoken slot, carrying unfinished XML across budget cutoffs and holds."""
+         protocol = self.protocol
+         for token in ids:
+             if token == protocol.abort:
+@@ -190,5 +191,5 @@ class ToolStream:
+                 }
+             elif self.fragment is not None and protocol.ordinary.is_ordinary_token_id(token):
+                 self.fragment.append(token)
+-        if not ids or ids[-1] != protocol.budget_reached:
++        if not ids or ids[-1] not in (protocol.budget_reached, getattr(protocol, "hold", None)):
+             self.fragment = None

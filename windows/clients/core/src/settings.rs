@@ -43,13 +43,14 @@ pub struct Settings {
 }
 
 /// The shortcuts there are, with what each is at first.
-pub const SHORTCUTS: [(&str, &str); 8] = [
+pub const SHORTCUTS: [(&str, &str); 9] = [
     ("talk", "Ctrl+Alt+Space"),
     ("open", "Ctrl+Alt+H"),
     ("live", "Ctrl+Alt+L"),
     ("mute", "Ctrl+Alt+M"),
     ("fresh", "Ctrl+Alt+N"),
     ("aloud", "Ctrl+Alt+R"),
+    ("hush", "Ctrl+Alt+S"),
     ("part", "Ctrl+Alt+P"),
     ("stop", ""),
 ];

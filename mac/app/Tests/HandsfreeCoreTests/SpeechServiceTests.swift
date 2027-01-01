@@ -142,4 +142,15 @@ import Testing
         let read = try JSONDecoder().decode(CompanionSettings.self, from: JSONEncoder().encode(clash))
         #expect(read.part == .defaultSpeak && read.speak == nil)
     }
+
+    @Test func theShortcutThatStopsAReplyIsItsOwnAndSavedSettingsGetIt() throws {
+        let s = CompanionSettings()
+        #expect(s.hush?.display == "⌃⌘.")
+        #expect(ShortcutRules.conflict(s.hush!, others: [s.talk, s.open!, s.live!, s.mute!, s.approve!, s.fresh!, s.part!, s.speak!]) == nil)
+        let old = try JSONDecoder().decode(CompanionSettings.self, from: Data(#"{"memoryEnabled":false}"#.utf8))
+        #expect(old.hush == .defaultHush)
+        var off = CompanionSettings()
+        off.hush = nil
+        #expect(try JSONDecoder().decode(CompanionSettings.self, from: JSONEncoder().encode(off)) == off)
+    }
 }

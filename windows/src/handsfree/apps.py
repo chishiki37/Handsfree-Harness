@@ -400,7 +400,11 @@ def open_name(spoken: str, apps: list[App]) -> tuple[str | None, str | None]:
         return app.open_name, None
     if app.name.lower() == "finder":
         return "~", None  # the Finder is no app `open` reaches: its window on the home folder is
+    # "Grok" is in a folder of its own and "Grok Bot" is not: the user may mean either.
+    words = set(_words(app.name))
+    also = [a.open_name for a in apps if a.reachable and words <= set(_words(a.name))][:3]
+    other = "".join(f' If the user means {n}, that is another app: open "{n}".' for n in also)
     return None, (
-        f"{app.name} is installed, but not in a folder open looks in. In Drive mode use Spotlight: "
+        f"{app.name} is installed, but not in a folder open looks in.{other} In Drive mode use Spotlight: "
         + SPOTLIGHT.format(name=app.name)
     )
